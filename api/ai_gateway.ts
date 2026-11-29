@@ -1083,10 +1083,11 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       // The failed primary attempt is its own ledger row so its (possibly
       // billed) cost is persisted before the reservation is released.
       if (!options.fallbackProbe) record(failureTelemetry(randomUUID(), outcome, false, roundedLatency(started), { attempt: 'primary', parent_run_id: runId }));
-      // A 4xx refusal (a revoked key's 401, a 429) generated nothing: free the shared reservation so the
-      // fallback can reserve its own. A 5xx or network failure is ambiguous and keeps it (shared-admission.md).
-      const refused = outcome.httpStatus !== undefined && outcome.httpStatus >= 400 && outcome.httpStatus < 500;
-      await sharedReservation?.settle(refused ? 0 : null);
+      // SPEC-005 AC-03: a primary key refused with 401 on the way to a second provider generated nothing,
+      // so its shared reservation is freed for the fallback. Every other HTTP error (429 included) keeps
+      // its reservation until reconciliation (shared-admission.md).
+      const keyRefused = outcome.httpStatus === 401 && config.fallbackTarget.secondProvider;
+      await sharedReservation?.settle(keyRefused ? 0 : null);
       sharedReservation = undefined;
       releaseBudget?.();
       releaseBudget = undefined;

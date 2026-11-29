@@ -352,3 +352,13 @@ test('a primary 401 frees its shared reservation before the second provider rese
   assert.equal(settled[0], 0); // the refused primary released its reservation
   assert.equal(settled.length, 2);
 });
+
+
+test('a primary 429 keeps its shared reservation (only a 401 to a second provider frees it)', async () => {
+  const settled: Array<number | null> = [];
+  const attemptAdmission = { reserve: async () => ({ settle: async (cost: number | null) => { settled.push(cost); } }) };
+  await withFetch(429, async () => {
+    await generateAi(request, env(second), { attemptAdmission } as any);
+  });
+  assert.equal(settled[0], null);
+});
