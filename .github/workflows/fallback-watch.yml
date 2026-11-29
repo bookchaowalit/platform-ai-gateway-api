@@ -1,23 +1,16 @@
-# Fallback watch (SPEC-005 follow-up). Two modes, both started by the jobs queue:
-#   activity  hourly (job `ai-fallback-watch`, cron "12 * * * *" UTC): read GET /api/ai/status and send
-#             a Telegram alert when the gateway answered on its fallback (Groq) in the last hour.
-#   probe     weekly (job `ai-fallback-probe`, cron "42 1 * * 1" UTC = Monday 08:42 Bangkok): run this
-#             commit's gateway code with an unreachable primary against the real Groq key, and alert
-#             on Telegram when the fallback no longer answers (key revoked, model retired, API change).
+# Fallback watch (SPEC-005 follow-up), started by the jobs queue (job `ai-fallback-watch`, cron
+# "12 * * * *" UTC): read GET /api/ai/status and send a Telegram alert for every run that went to the
+# fallback since the previous scheduled slot (the primary provider is failing over).
+# The weekly path check is fallback-probe.yml (its own workflow, so the jobs queue tells them apart).
 #
 # Public repository: GitHub-hosted runner and a public log, so output is counts and error classes
-# only. A run that fails or stops arriving reaches Telegram through the uptime Worker heartbeats
-# `ai-fallback-watch` and `ai-fallback-probe`.
+# only. A run that fails or stops arriving reaches Telegram through the uptime heartbeat
+# `ai-fallback-watch`.
 name: Fallback watch
 
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "activity (hourly status read) or probe (weekly Groq path check)"
-        type: choice
-        options: [activity, probe]
-        default: activity
       source:
         description: "who started the run"
         type: choice
@@ -28,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fallback-watch-${{ inputs.mode }}
+  group: fallback-watch
   cancel-in-progress: false
 
 jobs:
@@ -44,61 +37,26 @@ jobs:
         run: python3 -m unittest ops/test_fallback_watch.py
 
       - name: Fallback activity
-        id: activity
-        if: ${{ inputs.mode == 'activity' }}
+        id: watch
         env:
           GATEWAY_STATUS_TOKEN: ${{ secrets.GATEWAY_STATUS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SLOT_MINUTE: "12"
         run: |
           set +e
           python3 ops/fallback_watch.py activity
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node
-        if: ${{ inputs.mode == 'probe' }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          cache: npm
-
-      # Separate step with no secrets in its environment, and no install scripts.
-      - name: Install (no secrets)
-        if: ${{ inputs.mode == 'probe' }}
-        run: npm ci --no-audit --no-fund --ignore-scripts
-
-      - name: Groq path probe
-        id: probe
-        if: ${{ inputs.mode == 'probe' }}
-        env:
-          FALLBACK_PROBE_API_KEY: ${{ secrets.FALLBACK_PROBE_API_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          set +e
-          ./node_modules/.bin/tsx ops/fallback_probe.mts > "$RUNNER_TEMP/probe.out" 2>&1
-          code=$?
-          set -e
-          cat "$RUNNER_TEMP/probe.out" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$code" != "0" ]; then
-            reason="$(tail -n 3 "$RUNNER_TEMP/probe.out" | cut -c1-300)"
-            python3 ops/fallback_watch.py notify "🚨 AI gateway: ตัวสำรอง Groq ใช้ไม่ได้ (ทดสอบรายสัปดาห์)
-          ${reason}
-          ถ้า OpenAI ล่มตอนนี้ แอปจะไม่มีตัวสำรอง — เช็ก Groq key / โมเดลใน Railway AI_GATEWAY_FALLBACK_*" || true
-          fi
-          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
-
       - name: Heartbeat
         if: ${{ always() }}
         env:
           HEARTBEAT_TOKEN: ${{ secrets.HEARTBEAT_TOKEN }}
-          MODE: ${{ inputs.mode }}
-          CODE: ${{ inputs.mode == 'probe' && steps.probe.outputs.exit_code || steps.activity.outputs.exit_code }}
+          CODE: ${{ steps.watch.outputs.exit_code }}
         run: |
-          job="ai-fallback-watch"; [ "$MODE" = "probe" ] && job="ai-fallback-probe"
-          if [ "$CODE" = "0" ]; then body='{"ok":true,"failed":[]}'; else body="{\"ok\":false,\"failed\":[\"$MODE\"]}"; fi
-          echo "heartbeat $job: $body"
-          curl -fsS -X POST "https://monitor.bookchaowalit.com/heartbeat/$job" \
+          if [ "$CODE" = "0" ]; then body='{"ok":true,"failed":[]}'; else body='{"ok":false,"failed":["activity"]}'; fi
+          echo "heartbeat ai-fallback-watch: $body"
+          curl -fsS -X POST "https://monitor.bookchaowalit.com/heartbeat/ai-fallback-watch" \
             -H "Authorization: Bearer $HEARTBEAT_TOKEN" -H "Content-Type: application/json" \
             -H "User-Agent: ai-gateway-fallback-watch/1" -d "$body"
           [ "$CODE" = "0" ]

@@ -1,0 +1,62 @@
+# Weekly fallback path check (SPEC-005 follow-up), started by the jobs queue (job `ai-fallback-probe`,
+# cron "42 1 * * 1" UTC = Monday 08:42 Bangkok). It calls POST /api/ai/fallback-probe: the deployed
+# gateway sends one short request straight to its configured fallback with its own key, budget and
+# telemetry, so no provider key leaves Railway. A failure (key revoked, model retired, fallback
+# removed, API change) goes to Telegram.
+#
+# Public repository: GitHub-hosted runner and a public log; the probe answer is a content-free
+# summary. A run that fails or stops arriving also reaches Telegram through the uptime heartbeat
+# `ai-fallback-probe`.
+name: Fallback probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "who started the run"
+        type: choice
+        options: [manual, jobs-queue]
+        default: manual
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fallback-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Watcher tests
+        run: python3 -m unittest ops/test_fallback_watch.py
+
+      - name: Fallback probe
+        id: probe
+        env:
+          GATEWAY_STATUS_TOKEN: ${{ secrets.GATEWAY_STATUS_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set +e
+          python3 ops/fallback_watch.py probe
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Heartbeat
+        if: ${{ always() }}
+        env:
+          HEARTBEAT_TOKEN: ${{ secrets.HEARTBEAT_TOKEN }}
+          CODE: ${{ steps.probe.outputs.exit_code }}
+        run: |
+          if [ "$CODE" = "0" ]; then body='{"ok":true,"failed":[]}'; else body='{"ok":false,"failed":["probe"]}'; fi
+          echo "heartbeat ai-fallback-probe: $body"
+          curl -fsS -X POST "https://monitor.bookchaowalit.com/heartbeat/ai-fallback-probe" \
+            -H "Authorization: Bearer $HEARTBEAT_TOKEN" -H "Content-Type: application/json" \
+            -H "User-Agent: ai-gateway-fallback-watch/1" -d "$body"
+          [ "$CODE" = "0" ]

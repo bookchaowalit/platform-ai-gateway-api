@@ -148,9 +148,19 @@ export interface FallbackActivity {
   last_at: string | null;
   /** Why the primary failed on that newest run (an error class such as provider_auth), or null. */
   last_primary_error_class: string | null;
+  /**
+   * The newest fallback runs of the last 24 hours (at most 50), oldest first, so a watcher can read
+   * exactly the window since its previous scheduled run instead of a sliding hour.
+   */
+  recent: Array<{ at: string; primary_error_class: string | null; failed: boolean }>;
 }
 
 const ERROR_CLASS = /^[a-z0-9_]{1,40}$/;
+// Probe rows (POST /api/ai/fallback-probe) test the path on purpose; they are not a failover.
+const FALLBACK_ROWS = `created_at >= datetime('now', '-24 hours')
+      AND json_extract(metadata_json, '$.fallback_used') = 1
+      AND COALESCE(json_extract(metadata_json, '$.primary_error_class'), '') <> 'fallback_probe'`;
+const safeClass = (value: unknown): string | null => (typeof value === 'string' && ERROR_CLASS.test(value) ? value : null);
 
 /**
  * Content-free fallback counters for /api/ai/status, so an outside watcher can alert when the
@@ -164,20 +174,21 @@ export function fallbackActivity(db: DatabaseSync): FallbackActivity {
       COUNT(*) AS last_24h,
       MAX(created_at) AS last_at
     FROM ai_run_telemetry
-    WHERE created_at >= datetime('now', '-24 hours')
-      AND json_extract(metadata_json, '$.fallback_used') = 1
+    WHERE ${FALLBACK_ROWS}
   `).get() as { last_1h: number; last_1h_failed: number; last_24h: number; last_at: string | null };
-  let lastClass: string | null = null;
-  if (row.last_at) {
-    const latest = db.prepare(`
-      SELECT json_extract(metadata_json, '$.primary_error_class') AS error_class
-      FROM ai_run_telemetry
-      WHERE created_at >= datetime('now', '-24 hours')
-        AND json_extract(metadata_json, '$.fallback_used') = 1
-      ORDER BY created_at DESC, rowid DESC LIMIT 1
-    `).get() as { error_class: unknown } | undefined;
-    const value = latest?.error_class;
-    lastClass = typeof value === 'string' && ERROR_CLASS.test(value) ? value : null;
-  }
-  return { last_1h: Number(row.last_1h), last_24h: Number(row.last_24h), last_1h_failed: Number(row.last_1h_failed), last_at: row.last_at ?? null, last_primary_error_class: lastClass };
+  const rows = db.prepare(`
+    SELECT created_at AS at, json_extract(metadata_json, '$.primary_error_class') AS error_class, status
+    FROM ai_run_telemetry
+    WHERE ${FALLBACK_ROWS}
+    ORDER BY created_at DESC, rowid DESC LIMIT 50
+  `).all() as Array<{ at: string; error_class: unknown; status: string }>;
+  const recent = rows.reverse().map((row) => ({ at: row.at, primary_error_class: safeClass(row.error_class), failed: row.status === 'error' }));
+  return {
+    last_1h: Number(row.last_1h),
+    last_24h: Number(row.last_24h),
+    last_1h_failed: Number(row.last_1h_failed),
+    last_at: row.last_at ?? null,
+    last_primary_error_class: recent.length ? recent[recent.length - 1].primary_error_class : null,
+    recent,
+  };
 }

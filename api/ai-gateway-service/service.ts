@@ -4,6 +4,8 @@
  * Exposes only:
  *   GET  /healthz          no auth, no configuration detail
  *   GET  /api/ai/status    scope api:read (includes content-free fallback_activity counters)
+ *   POST /api/ai/fallback-probe  scope ai:probe, scoped static token only: one fixed short request
+ *        straight to the configured fallback (budgeted and recorded); answers a content-free summary
  *   POST /api/ai/generate  scope ai:generate
  *   POST /api/media/route  scope ai:generate (metadata-only transcription routing)
  *   /api/ai/media/*, /internal/media/*  SPEC-003 image/video generation (api/media/http.ts)
@@ -50,6 +52,17 @@ export const SERVICE_ENV_DEFAULTS: Readonly<Record<string, string>> = {
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const SAFE_ID = /^[A-Za-z0-9_.:/-]{1,64}$/;
+
+/** The one request POST /api/ai/fallback-probe sends: short, internal, never caller-supplied. */
+const FALLBACK_PROBE_REQUEST = {
+  route: 'fallback-probe',
+  prompt_version: 'gateway-v1',
+  profile: 'fast',
+  privacy_class: 'internal',
+  token_budget: 1500,
+  max_output_tokens: 300,
+  messages: [{ role: 'user', content: 'ตอบสั้น ๆ หนึ่งประโยค: ระบบสำรองพร้อมไหม' }],
+};
 
 export type ServiceLogLine = Record<string, string | number | boolean | null>;
 
@@ -299,11 +312,12 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     metadata: { ...event.metadata, subject, ...(workspace ? { workspace_id: workspace } : {}), service: AI_GATEWAY_SERVICE_CONTRACT },
   });
 
-  async function handleGenerate(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handleGenerate(req: IncomingMessage, res: ServerResponse, probe = false): Promise<void> {
     const started = performance.now();
     const elapsed = () => Number((performance.now() - started).toFixed(3));
-    const result: WorkspaceAuthResult = await auth.authenticate(req, 'ai:generate');
-    if (!result.authorized || !['scoped', 'workspace-jwt', 'identity-jwt'].includes(result.method) || !result.subject) {
+    const result: WorkspaceAuthResult = await auth.authenticate(req, probe ? 'ai:probe' : 'ai:generate');
+    const allowedMethods = probe ? ['scoped'] : ['scoped', 'workspace-jwt', 'identity-jwt'];
+    if (!result.authorized || !allowedMethods.includes(result.method) || !result.subject) {
       logRun({ subject: result.subject, http_status: result.status || 401, code: 'unauthorized', request_ms: elapsed() });
       return authFailure(res, result.authorized ? { ...result, authorized: false, status: 401 } : result);
     }
@@ -312,8 +326,8 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
       return sendError(res, 400, 'Workspace authority must come from the verified JWT', 'workspace_override_denied');
     }
 
-    let body: unknown;
-    try {
+    let body: unknown = FALLBACK_PROBE_REQUEST;
+    if (!probe) try {
       body = await readJsonBody(req, maxBodyBytes);
     } catch (error) {
       const httpError = error instanceof HttpError ? error : new HttpError(400, 'Request body could not be read', 'invalid_body');
@@ -370,8 +384,24 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
           budgetGuard,
           attemptAdmission: shared?.forCaller(result.authorization!),
           recordTelemetry: (event) => store.record(withSubject(event, subject, result.workspace)),
+          fallbackProbe: probe,
         });
         logRun({ subject, http_status: 200, code: 'ok', request_ms: elapsed() }, generated.telemetry);
+        if (probe) {
+          const r = generated.response;
+          return sendJson(res, 200, {
+            contract: AI_GATEWAY_CONTRACT,
+            ok: r.fallback_used && typeof r.content === 'string' && r.content.trim() !== '',
+            provider: r.provider,
+            model: r.model,
+            fallback_used: r.fallback_used,
+            answered: typeof r.content === 'string' && r.content.trim() !== '',
+            finish_reason: ['stop', 'length'].includes(String(r.finish_reason)) ? r.finish_reason : 'other',
+            total_tokens: r.usage.total_tokens,
+            estimated_cost_usd: r.estimated_cost_usd,
+            latency_ms: r.latency_ms,
+          });
+        }
         return sendJson(res, 200, generated.response, aiRateLimitHeaders(permit));
       } catch (error) {
         if (error instanceof SharedAdmissionError) {
@@ -443,6 +473,11 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
           telemetry_store: store.ping() ? 'available' : 'unavailable',
         },
       });
+    }
+
+    if (path === '/api/ai/fallback-probe') {
+      if (method !== 'POST') return sendError(res, 405, 'Method Not Allowed', 'method_not_allowed', { Allow: 'POST' });
+      return handleGenerate(req, res, true);
     }
 
     if (path === '/api/ai/generate') {
