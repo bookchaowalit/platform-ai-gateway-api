@@ -1103,9 +1103,15 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     // "bounded", so one unmetered row cannot make the budget guard refuse every later call.
     const usageEstimated = (inputTokens === null || outputTokens === null)
       && fallbackUsed && config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded';
+    // Keep whatever the provider did report; fill only the missing side, from total_tokens when it is
+    // consistent, else with the reserved worst case for that side.
+    const billedInput = inputTokens ?? (totalTokens !== null && outputTokens !== null && totalTokens >= outputTokens
+      ? totalTokens - outputTokens : estimatedInputTokens);
+    const billedOutput = outputTokens ?? (totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens
+      ? totalTokens - inputTokens : request.maxOutputTokens);
     const actualCost = inputTokens !== null && outputTokens !== null
       ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
-      : usageEstimated ? estimateFor(true) : null;
+      : usageEstimated ? costFor(billedInput, billedOutput, ...ratesFor(true)) : null;
     const status = totalTokens !== null && totalTokens > request.tokenBudget ? 'budget_exceeded' : 'success';
     const telemetry: AiTelemetryEvent = {
       run_id: runId,
@@ -1136,9 +1142,8 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       },
     };
     record(telemetry);
-    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null
-      ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
-      : usageEstimated ? sharedEstimateFor(true) : null);
+    // Shared admission keeps its reservation when usage is not known (null), as for any unmetered call.
+    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null ? sharedCostFor(inputTokens, outputTokens, fallbackUsed) : null);
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,

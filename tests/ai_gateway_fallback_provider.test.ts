@@ -254,3 +254,25 @@ test('AC-10 a second provider that omits usage is charged the reserved estimate,
     globalThis.fetch = originalFetch;
   }
 });
+
+test('AC-10 partial usage keeps the reported side and fills the other from total_tokens or the worst case', async () => {
+  const originalFetch = globalThis.fetch;
+  let usage: Record<string, number> = {};
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.model === 'test-model') return new Response('busy', { status: 503 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage }), { status: 200 });
+  };
+  try {
+    usage = { prompt_tokens: 1000, total_tokens: 1010 };
+    let result = await generateAi(request, env(second));
+    // 1000 * 0.03 / 1000 + 10 * 0.06 / 1000
+    assert.equal(result.response.estimated_cost_usd, 0.0306);
+    usage = { prompt_tokens: 1000 };
+    result = await generateAi(request, env(second));
+    // output side falls back to max_output_tokens (64)
+    assert.equal(result.response.estimated_cost_usd, 0.03384);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

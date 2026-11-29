@@ -59,8 +59,10 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
   `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and the new `AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` are on
   (the old flag was given for the primary provider and does not cover a new vendor).
 - **AC-10** When the second provider answers without usage counts and the cost policy is `bounded`, the call is
-  charged the reserved worst-case estimate (`metadata.cost_source: reserved_estimate`), never NULL, so one
-  unmetered row cannot make the budget guard refuse every later call. `AI_GATEWAY_FALLBACK_API_KEY` equal to the
+  charged what it did report plus the missing side (from `total_tokens` when consistent, else the reserved worst
+  case), with `metadata.cost_source: reserved_estimate`, never NULL in telemetry, so one
+  unmetered row cannot make the budget guard refuse every later call. Shared admission still settles NULL (keeps its
+  reservation). `AI_GATEWAY_FALLBACK_API_KEY` equal to the
   primary key is refused at startup (AC-06).
 - **AC-09** Provider calls never follow redirects (`redirect: 'error'`): a redirect would re-send the prompt to a host
   that was never checked. A redirect counts as a network error (retryable).
