@@ -166,6 +166,8 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
     // "unknown" would make the budget guard refuse every fallback reservation after a primary error.
     { ...second, AI_GATEWAY_ERROR_COST_POLICY: 'unknown' },
     { ...second, AI_GATEWAY_ERROR_COST_POLICY: undefined },
+    // The primary endpoint is not a second provider.
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'http://127.0.0.1:12345/v1/' },
     // The primary key must never go to another vendor.
     { ...second, AI_GATEWAY_FALLBACK_API_KEY: 'primary-key' },
   ];
@@ -272,6 +274,10 @@ test('AC-10 partial usage keeps the reported side and fills the other from total
     result = await generateAi(request, env(second));
     // output side falls back to max_output_tokens (64)
     assert.equal(result.response.estimated_cost_usd, 0.03384);
+    usage = { total_tokens: 1010 };
+    result = await generateAi(request, env(second));
+    // only a total: every token at the higher rate, 1010 * 0.06 / 1000
+    assert.equal(result.response.estimated_cost_usd, 0.0606);
   } finally {
     globalThis.fetch = originalFetch;
   }

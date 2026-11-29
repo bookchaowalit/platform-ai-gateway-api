@@ -423,6 +423,9 @@ function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fal
   const local = isLoopbackHost(baseUrl.hostname);
   const apiKey = (env.AI_GATEWAY_FALLBACK_API_KEY || '').trim();
   if (!apiKey && (!local || env.NODE_ENV === 'production')) throw invalid();
+  // The same endpoint as the primary is not a second provider: it would fail together with it.
+  const sameEndpoint = (a: URL, b: URL) => a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
+  if (sameEndpoint(baseUrl, primary.baseUrl)) throw invalid();
   // The primary key must never be sent to another vendor (a copy-paste slip).
   if (apiKey && apiKey === (env.AI_GATEWAY_API_KEY || '').trim()) throw invalid();
   // A second provider with no fallback model would never be used: refuse it rather than look protected.
@@ -455,7 +458,9 @@ export function fallbackProviderConfigError(env: NodeJS.ProcessEnv): string | nu
   if (!(env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim()) return null;
   try {
     const options = readRequestOptions(env);
-    const primary: ProviderTarget = { name: 'primary', baseUrl: new URL('http://127.0.0.1/'), apiKey: '', tokenParam: options.tokenParam, sendTemperature: options.sendTemperature, reasoningEffort: options.reasoningEffort, omitReasoningEffort: false, secondProvider: false };
+    let primaryUrl: URL;
+    try { primaryUrl = new URL((env.AI_GATEWAY_BASE_URL || '').trim()); } catch { primaryUrl = new URL('http://primary.invalid/'); }
+    const primary: ProviderTarget = { name: 'primary', baseUrl: primaryUrl, apiKey: '', tokenParam: options.tokenParam, sendTemperature: options.sendTemperature, reasoningEffort: options.reasoningEffort, omitReasoningEffort: false, secondProvider: false };
     readFallbackTarget(env, primary, fallbackModels(env));
     return null;
   } catch {
@@ -1111,7 +1116,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       ? totalTokens - inputTokens : request.maxOutputTokens);
     const actualCost = inputTokens !== null && outputTokens !== null
       ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
-      : usageEstimated ? costFor(billedInput, billedOutput, ...ratesFor(true)) : null;
+      : usageEstimated
+        ? inputTokens === null && outputTokens === null && totalTokens !== null
+          // Only a total: price every token at the higher of the two rates (never under-bill).
+          ? costFor(totalTokens, 0, Math.max(...ratesFor(true).map((rate) => rate ?? 0)), 0)
+          : costFor(billedInput, billedOutput, ...ratesFor(true))
+        : null;
     const status = totalTokens !== null && totalTokens > request.tokenBudget ? 'budget_exceeded' : 'success';
     const telemetry: AiTelemetryEvent = {
       run_id: runId,
