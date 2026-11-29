@@ -198,6 +198,15 @@ Worker (`workers/media-worker`, Wrangler): see `wrangler.toml` for the queue, DL
 four secrets (`MEDIA_ENQUEUE_TOKEN`, `MEDIA_QUEUE_KEY`, `MEDIA_WORKER_GATEWAY_TOKEN`, `OPENAI_API_KEY`). Deploy with
 `npx wrangler deploy` from that directory; tests run from the repository root.
 
+**Fallback and second image provider (P1b, AC-11).** A `single` request whose attempt fails `provider_error` or
+`timeout` gets one more attempt on the next model (`policy.fallback_depth`, now 1), re-routed at that moment and
+reserved before it is enqueued; if it cannot be reserved the request ends `failed` with `error.code: budget_exceeded`.
+`content_policy` and every other code is final; `compare` never falls back. The read shows every attempt with its
+code. The second provider is Cloudflare Workers AI (`cloudflare-flux-schnell`, FLUX.1 schnell, 1:1 only, n = 1) through
+the worker's `AI` binding (`[ai]` in `wrangler.toml`), so it needs no key: it is used only once `cloudflare` is added
+to `AI_GATEWAY_MEDIA_PROVIDERS` (its `credential_env` is a label the gateway never reads) and the worker is deployed
+with the binding. OpenAI stays first in every image profile.
+
 ## Staged shared admission
 
 The default production behavior remains unchanged. Explicit workspace JWT and

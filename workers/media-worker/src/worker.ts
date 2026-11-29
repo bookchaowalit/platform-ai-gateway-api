@@ -13,6 +13,7 @@
 
 import { constantTimeEqual, isQueueMessageShape, verifyQueueMessage, type SignedQueueMessage } from '../../../api/media/crypto.js';
 import { createOpenAiImagesAdapter } from './openai.js';
+import { createWorkersAiImagesAdapter, type AiBindingLike } from './workers-ai.js';
 
 export interface QueueLike {
   send(body: unknown, options?: { delaySeconds?: number }): Promise<void>;
@@ -37,6 +38,8 @@ export interface WorkerEnv {
   MEDIA_ENQUEUE_TOKEN: string;
   MEDIA_QUEUE_KEY: string;
   OPENAI_API_KEY?: string;
+  /** Workers AI binding (`[ai] binding = "AI"`), for the workers-ai-images adapter; no key. */
+  AI?: AiBindingLike;
 }
 
 export interface MessageLike<T> {
@@ -71,10 +74,16 @@ export interface AdapterJob {
   payload: { prompt: string; negative_prompt?: string; format?: string; n?: number; seconds?: number; params?: Record<string, unknown> };
 }
 
+export interface AdapterOutput {
+  bytes: Uint8Array;
+  /** Set by adapters whose provider picks the format (e.g. Workers AI returns JPEG); else the requested format. */
+  format?: 'png' | 'jpeg' | 'webp';
+}
+
 export interface MediaAdapter {
   /** True when a re-submit with the same idempotency key cannot create a second paid job. */
   supportsIdempotency: boolean;
-  submit(job: AdapterJob): Promise<{ kind: 'sync'; outputs: Array<{ bytes: Uint8Array }> }>;
+  submit(job: AdapterJob): Promise<{ kind: 'sync'; outputs: AdapterOutput[] }>;
 }
 
 export interface QueueDeps {
@@ -199,6 +208,7 @@ async function sha256(bytes: Uint8Array): Promise<string> {
 function defaultAdapters(env: WorkerEnv, fetchImpl: typeof fetch): Record<string, MediaAdapter> {
   const adapters: Record<string, MediaAdapter> = {};
   if (env.OPENAI_API_KEY) adapters['openai-images'] = createOpenAiImagesAdapter({ apiKey: env.OPENAI_API_KEY, fetchImpl });
+  if (env.AI) adapters['workers-ai-images'] = createWorkersAiImagesAdapter({ ai: env.AI });
   return adapters;
 }
 
@@ -280,7 +290,7 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     call(message.attempt_id, 'heartbeat', { lease_id: granted.lease_id }).catch(() => undefined);
   }, HEARTBEAT_MS);
   try {
-    let outputs: Array<{ bytes: Uint8Array }>;
+    let outputs: AdapterOutput[];
     try {
       const result = await adapter.submit({
         provider_model: attempt.provider_model,
@@ -297,11 +307,11 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
       return 'ack';
     }
 
-    const format = String(granted.payload.format ?? 'png');
+    const requested = String(granted.payload.format ?? 'png');
+    const formatOf = (o: AdapterOutput) => String(o.format ?? requested);
     const expected = attempt.kind === 'image' ? Number(granted.payload.n ?? 1) : 1;
-    const check = MAGIC[format];
-    if (attempt.kind !== 'image' || !check || outputs.length !== expected
-      || outputs.some((o) => !(o.bytes instanceof Uint8Array) || o.bytes.length > MAX_IMAGE_BYTES || !check(o.bytes))) {
+    if (attempt.kind !== 'image' || outputs.length !== expected
+      || outputs.some((o) => !(o.bytes instanceof Uint8Array) || o.bytes.length > MAX_IMAGE_BYTES || !Object.hasOwn(MAGIC, formatOf(o)) || !MAGIC[formatOf(o)](o.bytes))) {
       await report({ state: 'failed', error_code: 'invalid_response' });
       return 'ack';
     }
@@ -310,6 +320,7 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     try {
       for (let i = 0; i < outputs.length; i += 1) {
         const bytes = outputs[i].bytes;
+        const format = formatOf(outputs[i]);
         const key = `${attempt.object_key_prefix}${message.attempt_id}-${i}.${format === 'jpeg' ? 'jpg' : format}`;
         await env.MEDIA_BUCKET.put(key, bytes, {
           httpMetadata: { contentType: CONTENT_TYPE[format] },

@@ -7,7 +7,7 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
 | Field | Value |
 |---|---|
 | Spec ID / version | SPEC-003 / 1.1 |
-| Status | approved 2026-11-11 (owner); P1a code complete on branch `spec/003-media-generation` (not pushed, not deployed); Q1–Q4 open, Q5 = option A |
+| Status | approved 2026-11-11 (owner); P1a code complete on branch `spec/003-media-generation` (not pushed, not deployed); P1b fallback (AC-11) and second image provider (Cloudflare Workers AI FLUX.1 schnell) on branch `feat/media-fallback` 2026-11-30 (not merged, not deployed); Q1–Q4 open, Q5 = option A |
 | Repository / path | bookchaowalit/platform-ai-gateway-api / `specs/003-media-generation/spec.md` |
 | Owner (maker) | Claude Code |
 | Reviewer (checker) | Fresh Claude reviewer session (no maker context), plus Codex review at Stop |
@@ -506,7 +506,7 @@ Worker tests run the worker module under the same runner with the Workers bindin
 - **Then** on a `single` request, a retryable failure creates the next candidate's attempt (AC-06 reserve first), up to `fallback_depth`; the response shows each attempt with its error code
 - **And** `content_policy` is final: no fallback, request `failed` with `content_policy`, provider text never echoed
 - **And** `compare` requests do not fall back; a failed model stays failed in the set
-- **Test:** `tests/media_jobs.test.ts > "AC-11 …"` (3 tests) · integration
+- **Test:** `tests/media_jobs.test.ts > "AC-11 …"` (8 tests: retryable → reserved and dispatched next model, depth cap and TTL timeout, non-retryable codes final, compare, budget refusal, re-route skips, duplicate report, lost enqueue) · integration. Fallback state lives in `027_media_fallback.sql` (`media_request_routes`: content-free routing inputs; `media_attempt_fallbacks`: one decision per failed attempt)
 
 ### AC-12 — Reading results (P1a; `wait_ms` P1b)
 

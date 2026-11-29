@@ -27,6 +27,8 @@ export type SkipReason =
 /** Adapters the worker ships. `returns_urls` adapters must list the hosts their outputs come from. */
 export const KNOWN_MEDIA_ADAPTERS: Record<string, { returns_urls: boolean }> = {
   'openai-images': { returns_urls: false },
+  // Cloudflare Workers AI through the worker's AI binding: base64 output, no key, no URLs.
+  'workers-ai-images': { returns_urls: false },
   // Test adapters, used only by fixtures.
   'fake-sync': { returns_urls: false },
   'fake-url': { returns_urls: true },
@@ -214,8 +216,8 @@ function checkModel(id: string, model: unknown, providers: Record<string, unknow
   if (typeof model.provider_model !== 'string' || model.provider_model === '') problems.push(`model ${id}: provider_model is missing`);
   if (model.kind !== 'image' && model.kind !== 'video') problems.push(`model ${id}: kind is invalid`);
   if (typeof model.enabled !== 'boolean') problems.push(`model ${id}: enabled must be a boolean`);
-  // Setup-day guard: an enabled model must name a real provider model.
-  if (model.enabled === true && (model.provider_model === 'set-on-setup-day' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(String(model.provider_model)))) {
+  // Setup-day guard: an enabled model must name a real provider model (Workers AI ids start with @cf/).
+  if (model.enabled === true && (model.provider_model === 'set-on-setup-day' || !/^@?[A-Za-z0-9._:/-]{1,128}$/.test(String(model.provider_model)))) {
     problems.push(`model ${id}: provider_model is not set for an enabled model`);
   }
 

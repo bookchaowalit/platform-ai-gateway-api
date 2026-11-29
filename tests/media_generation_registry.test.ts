@@ -276,3 +276,35 @@ test('policy.max_prompt_chars, when present, must be a positive integer', () => 
   ok.policy.max_prompt_chars = 1000;
   assert.deepEqual(validateMediaGenerationRegistry(ok).problems.filter((p) => /max_prompt_chars/.test(p)), []);
 });
+
+test('SPEC-003 shipped registry: valid, OpenAI primary, Workers AI flux second with sourced prices and fallback_depth 1', async () => {
+  const { readFileSync } = await import('node:fs');
+  const shipped = JSON.parse(readFileSync(new URL('../platform/media-generation-routing.json', import.meta.url), 'utf8')) as MediaGenerationRegistry;
+  assert.deepEqual(validateMediaGenerationRegistry(shipped).problems, []);
+  assert.equal(shipped.policy.fallback_depth, 1);
+  for (const profile of Object.values(shipped.profiles).filter((p) => p.kind === 'image')) {
+    assert.deepEqual(profile.models.slice(0, 2), ['openai-image', 'cloudflare-flux-schnell']);
+  }
+  const flux = shipped.models['cloudflare-flux-schnell'];
+  assert.equal(shipped.providers[flux.provider].adapter, 'workers-ai-images');
+  assert.equal(flux.provider_model, '@cf/black-forest-labs/flux-1-schnell');
+  assert.deepEqual(flux.capabilities.aspects, ['1:1'], 'the model only renders a fixed square size');
+  assert.equal(flux.capabilities.max_n, 1);
+  assert.match(flux.pricing.source, /^https:\/\/developers\.cloudflare\.com\/workers-ai\/platform\/pricing\/$/);
+  // 4 tiles x 0.0000528 + steps x 0.0001056, rounded up.
+  const cost = (steps: number) => 4 * 0.0000528 + steps * 0.0001056;
+  for (const [resolution, steps] of Object.entries({ draft: 4, standard: 4, high: 8 })) {
+    assert.equal(flux.param_map.resolution[resolution].steps, steps);
+    assert.ok(flux.pricing.usd[`1:1|${resolution}`] >= cost(steps), resolution);
+  }
+  const route = (providers: string[]) => routeMediaGeneration(shipped, { kind: 'image', mode: 'single', profile: 'social-square-photo', aspect: '1:1', n: 1, privacy_class: 'internal' }, {
+    now: new Date('2026-11-30T00:00:00Z'),
+    hasCredential: (name) => providers.some((p) => shipped.providers[p].credential_env === name),
+    subjectAllowsModel: () => true,
+    budgetAllows: () => true,
+  });
+  const both = route(['openai', 'cloudflare']);
+  assert.deepEqual([both.selected.map((p) => p.model_id), both.fallbacks.map((p) => p.model_id)], [['openai-image'], ['cloudflare-flux-schnell']]);
+  const openaiOnly = route(['openai']);
+  assert.deepEqual(openaiOnly.fallbacks, [], 'until cloudflare is listed in AI_GATEWAY_MEDIA_PROVIDERS nothing changes');
+});
