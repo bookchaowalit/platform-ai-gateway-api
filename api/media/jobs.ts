@@ -919,8 +919,11 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     // All async work happens before the transaction; the decision below re-reads the row and is synchronous.
     const kind = (selectRequest.get(first.request_id) as unknown as RequestRow).kind;
     const prefix = `${kind === 'image' ? 'images' : 'videos'}/${await subjectHash(subjectHashKey, first.subject_key)}/`;
-    if (state === 'failed' && !TERMINAL.has(first.status)) await loadFallbackParams(first.request_id, raw.error_code);
     const at = now();
+    // The payload is opened only for a report whose lease already checks out (current lease id, not
+    // expired, growing report_seq); decideReport re-checks all of it inside the transaction.
+    const leaseOk = first.lease_id !== null && constantTimeEqual(first.lease_id, leaseId) && !leaseExpired(first, at) && (seq as number) > first.report_seq;
+    if (state === 'failed' && leaseOk && !TERMINAL.has(first.status)) await loadFallbackParams(first.request_id, raw.error_code);
 
     db.exec('BEGIN IMMEDIATE');
     let result: MediaResult;
@@ -1158,7 +1161,10 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
         if (age >= ttl) {
           await loadFallbackParams(attempt.request_id, 'timeout');
           try {
-            settle(attempt, 'failed', 'timeout', costIfClosedNow(attempt));
+            // A report may have landed while the payload was opened: close the row as it is now (no await
+            // between this read and the settle), and never a row that is already terminal.
+            const latest = selectAttempt.get(attempt.id) as unknown as AttemptRow;
+            if (!TERMINAL.has(latest.status)) settle(latest, 'failed', 'timeout', costIfClosedNow(latest));
           } finally {
             fallbackParams.delete(attempt.request_id);
           }

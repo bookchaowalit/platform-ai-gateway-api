@@ -1147,3 +1147,49 @@ test('Codex: an unknown error code is a 400 with detail unknown_error_code (lets
   const refused = await h.jobs.report(h.sent[0].attempt_id, { lease_id: lease.lease_id, report_seq: 1, state: 'failed', error_code: 'made_up' });
   assert.deepEqual([refused.status, (refused.body as { detail: string }).detail], [400, 'unknown_error_code']);
 });
+
+test('Codex: a report with a wrong or stale lease never opens the payload', async () => {
+  assert.ok(PAYLOAD_KEYS.ok);
+  // Count every look into the key ring: opening a payload must read it.
+  let reads = 0;
+  const counted = new Proxy(PAYLOAD_KEYS.keys, { get: (target, prop, receiver) => { if (prop === 'keys') reads += 1; return Reflect.get(target, prop, receiver); } });
+  const h = harness({ AI_GATEWAY_MEDIA_PROVIDERS: 'vendor-a,vendor-b,vendor-c' }, { registry: fallbackRegistry(), payloadKeys: counted });
+  await h.jobs.create(caller, body(), {});
+  const id = h.sent[0].attempt_id;
+  const lease = (await startLease(h)).body as { lease_id: string };
+  await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 1, state: 'submit_started' });
+  const before = reads;
+  for (const bad of [{ lease_id: 'other', report_seq: 2 }, { lease_id: lease.lease_id, report_seq: 1 }]) {
+    assert.equal((await h.jobs.report(id, { ...bad, state: 'failed', error_code: 'provider_error' })).status, 409);
+  }
+  assert.equal(reads, before, 'refused reports never touched the key ring');
+  assert.equal((await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 2, state: 'failed', error_code: 'provider_error' })).status, 200);
+  assert.ok(reads > before, 'the valid report opened the payload for the fallback check');
+  assert.equal(h.sent.length, 2);
+});
+
+test('Codex: the TTL pass closes the attempt as it is now, not as it was before the payload was opened', async () => {
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body(), {});
+  const id = h.sent[0].attempt_id;
+  await startLease(h); // leased, not yet submit_started: closing it now would settle 0
+  h.clock.now += 61 * 60_000;
+  // housekeeping runs synchronously up to its first await (opening the payload); the worker's
+  // submit_started lands in that gap.
+  const pass = h.jobs.housekeeping();
+  h.store.db.prepare("UPDATE media_attempts SET status = 'submit_started', submit_started_at = ? WHERE id = ?").run(new Date(h.clock.now).toISOString(), id);
+  await pass;
+  assert.deepEqual([attemptRow(h, id).status, attemptRow(h, id).error_code, attemptRow(h, id).cost_usd], ['failed', 'timeout', 0.04], 'settled from the fresh row');
+  // And a row that turned terminal in the gap is left alone (no second settlement, no fallback).
+  const h2 = fallbackHarness();
+  await h2.jobs.create(caller, body(), {});
+  const id2 = h2.sent[0].attempt_id;
+  await startLease(h2);
+  h2.clock.now += 61 * 60_000;
+  const pass2 = h2.jobs.housekeeping();
+  h2.store.db.prepare("UPDATE media_attempts SET status = 'completed', cost_usd = 0.04 WHERE id = ?").run(id2);
+  await pass2;
+  assert.equal(attemptRow(h2, id2).status, 'completed');
+  assert.equal(count(h2, 'SELECT COUNT(*) AS n FROM media_attempt_fallbacks'), 0);
+  assert.equal(h2.sent.length, 1);
+});

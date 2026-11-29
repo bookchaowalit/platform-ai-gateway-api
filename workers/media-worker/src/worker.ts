@@ -62,12 +62,13 @@ export interface MessageBatchLike<T> {
 export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response' | 'timeout';
 
 /**
- * Codes a gateway older than the fallback release does not know, with the legacy code it does. Deploy
+ * Codes a gateway older than the fallback release does not know, with a legacy code it does. Deploy
  * order is gateway first, then worker; if the worker still meets an older gateway, a refused report is
- * sent once more with the legacy code so the paid outcome is never lost. provider_rejected keeps its
- * not-charged flag; storage_error stays charged (the paid call happened).
+ * sent once more with the legacy code so the paid outcome is never lost. The legacy codes are final
+ * (never `provider_error`), so a re-report can never trigger a fallback (no policy shopping) even on a
+ * new gateway: provider_rejected -> invalid_input (not charged), storage_error -> invalid_response (charged).
  */
-const LEGACY_ERROR_CODES: Record<string, string> = { provider_rejected: 'provider_error', storage_error: 'provider_error' };
+const LEGACY_ERROR_CODES: Record<string, string> = { provider_rejected: 'invalid_input', storage_error: 'invalid_response' };
 
 export class AdapterError extends Error {
   /** false when the provider refused the job (nothing generated or billed); undefined when unknown. */
@@ -277,7 +278,8 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     const body = { state: 'failed', error_code: code, ...(notCharged ? { provider_charged: false } : {}) };
     const sent = await report(body);
     const legacy = LEGACY_ERROR_CODES[code];
-    if (legacy && sent.status === 400 && (sent.body.detail === 'unknown_error_code' || sent.body.error === 'invalid_request')) {
+    // A new gateway names an unknown code (detail); an older one answers a bare invalid_request with no detail.
+    if (legacy && sent.status === 400 && (sent.body.detail === 'unknown_error_code' || (sent.body.error === 'invalid_request' && sent.body.detail === undefined))) {
       // Fixed text only: no prompt, no provider text.
       console.warn(`media-worker: gateway refused error_code ${code}; re-reported as ${legacy}`);
       return report({ ...body, error_code: legacy });

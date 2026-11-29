@@ -7,7 +7,7 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
 | Field | Value |
 |---|---|
 | Spec ID / version | SPEC-003 / 1.1 |
-| Status | approved 2026-11-11 (owner); P1a code complete on branch `spec/003-media-generation` (not pushed, not deployed); P1b fallback (AC-11) and second image provider (Cloudflare Workers AI FLUX.1 schnell, shipped disabled and unpriced until owner approval) on branch `feat/media-fallback` 2026-11-30 (not merged, not deployed; deploy the gateway before the worker, which re-reports unknown new codes as `provider_error`); Q1–Q4 open, Q5 = option A |
+| Status | approved 2026-11-11 (owner); P1a code complete on branch `spec/003-media-generation` (not pushed, not deployed); P1b fallback (AC-11) and second image provider (Cloudflare Workers AI FLUX.1 schnell, shipped disabled and unpriced until owner approval) on branch `feat/media-fallback` 2026-11-30 (not merged, not deployed; deploy the gateway before the worker, which re-reports unknown new codes once with a final legacy code); Q1–Q4 open, Q5 = option A |
 | Repository / path | bookchaowalit/platform-ai-gateway-api / `specs/003-media-generation/spec.md` |
 | Owner (maker) | Claude Code |
 | Reviewer (checker) | Fresh Claude reviewer session (no maker context), plus Codex review at Stop |

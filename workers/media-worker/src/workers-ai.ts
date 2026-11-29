@@ -49,7 +49,8 @@ function classify(error: unknown): AdapterError {
   // A 5xx may come after the model ran: unknown outcome, charged conservatively (as openai.ts), whatever the text says.
   if (Number.isInteger(status) && status >= 500) return new AdapterError('provider_error');
   if (error instanceof AdapterTimeout) return new AdapterError('timeout');
-  if (/nsfw|safety|content policy|unsafe|moderation/i.test(text)) return new AdapterError('content_policy', false);
+  // Safety refusals (Workers AI 3030 "NSFW") are content_policy: final, no fallback, not charged.
+  if (/nsfw|3030|safety|content policy|unsafe|moderation/i.test(text)) return new AdapterError('content_policy', false);
   if (/invalid input|input validation|validation error|required properties|must not have additional|3010|5006/i.test(text)) {
     return new AdapterError('invalid_input', false);
   }

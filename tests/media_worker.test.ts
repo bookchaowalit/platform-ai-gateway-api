@@ -605,7 +605,7 @@ test('Codex: OpenAI timeouts (request or 200 body) are `timeout`, unknown outcom
   await assert.rejects(malformed.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'invalid_response');
 });
 
-test('Codex: rollout safety: an older gateway refusing a new error code gets one legacy re-report with the same charge flag', async () => {
+test('Codex: rollout safety: an older gateway refusing a new error code gets one final legacy re-report with the same charge flag', async () => {
   const warn = mock.method(console, 'warn', () => undefined);
   try {
     for (const [code, makeAdapter, legacyCharged] of [
@@ -623,7 +623,8 @@ test('Codex: rollout safety: an older gateway refusing a new error code gets one
       const b = batch([await signedMessage()]);
       await handleQueue(b.value, e, { fetch: gw.fetchImpl, adapters: { fake: makeAdapter() as MediaAdapter } });
       const failed = gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').map((c) => c.body);
-      assert.deepEqual(failed.map((r) => [r.error_code, r.provider_charged]), [[code, legacyCharged], ['provider_error', legacyCharged]], code);
+      const legacy = code === 'provider_rejected' ? 'invalid_input' : 'invalid_response';
+      assert.deepEqual(failed.map((r) => [r.error_code, r.provider_charged]), [[code, legacyCharged], [legacy, legacyCharged]], code);
       assert.ok(failed[1].report_seq > failed[0].report_seq);
       assert.deepEqual(b.acked, [0]);
     }
@@ -636,5 +637,23 @@ test('Codex: rollout safety: an older gateway refusing a new error code gets one
     assert.equal(gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').length, 1);
   } finally {
     warn.mock.restore();
+  }
+});
+
+test('Codex: a 400 with another detail is not re-reported (no legacy retry on a new gateway)', async () => {
+  const { env: e } = env();
+  const gw = gateway((path, body) => {
+    if (path.endsWith('/lease')) return { status: 200, body: leaseBody() };
+    if (body.state === 'failed') return { status: 400, body: { error: 'invalid_request', detail: 'something_else' } };
+    return { status: 200, body: { ok: true } };
+  });
+  await handleQueue(batch([await signedMessage()]).value, e, { fetch: gw.fetchImpl, adapters: { fake: { supportsIdempotency: false, submit: async () => { throw new AdapterError('provider_rejected', false); } } } });
+  assert.equal(gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').length, 1);
+});
+
+test('Codex: a Workers AI NSFW refusal (3030) is content_policy, not charged', async () => {
+  for (const message of ['3030: Input prompt contains NSFW content.', 'AiError: 3030']) {
+    const adapter = createWorkersAiImagesAdapter({ ai: { run: async () => { throw Object.assign(new Error(message), { status: 400 }); } } });
+    await assert.rejects(adapter.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'content_policy' && error.charged === false, message);
   }
 });
