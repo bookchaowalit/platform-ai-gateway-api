@@ -69,6 +69,27 @@ unknown arguments are rejected before any HTTP call. Errors are a fixed message 
   `tsx`; the hosted service build and Dockerfile do not use it.
 - Tests: `npm test` (`tests/ai_gateway_mcp.test.ts`; fake `fetch`, in-memory MCP client, no network).
 
+## Fallback on a second provider (SPEC-005)
+
+By default the fallback model (`AI_GATEWAY_FALLBACK_MODEL[_FAST|_BALANCED|_QUALITY]`) is called on the primary
+provider with the primary key, so a provider outage or a revoked key stops every caller. Set a second
+OpenAI-compatible provider (OpenRouter, Groq, or another vendor's OpenAI-compatible endpoint) to survive that:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AI_GATEWAY_FALLBACK_BASE_URL` | unset | Second provider base URL (`.../v1`); same rules as the primary (HTTPS, no credentials or query). Unset = old behaviour |
+| `AI_GATEWAY_FALLBACK_API_KEY` | unset | Key for that provider (Infisical first). Required unless the URL is local in a non-production test |
+| `AI_GATEWAY_FALLBACK_PROVIDER_NAME` | `fallback-provider` | Name in responses and telemetry when the fallback answered |
+| `AI_GATEWAY_FALLBACK_TOKEN_PARAM` / `_SEND_TEMPERATURE` | primary's values | Request options for the second provider |
+| `AI_GATEWAY_FALLBACK_REASONING_EFFORT` | primary's default | `omit` never sends `reasoning_effort` there (not even the caller's); another value replaces the default |
+
+With a second provider set, a primary 401/403 is also retried there (a 429, 5xx, timeout or network error always
+was). The fallback model names and `AI_GATEWAY_FALLBACK_INPUT/OUTPUT_USD_PER_1K` must be that provider's model ids
+and prices. An incomplete setup (bad URL, missing key, no fallback model, bad option) makes the service refuse to
+start. Subject-model calls (SPEC-004) still never fall back. Private requests fall back only with
+`AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED`: re-check the new provider's retention and training settings before
+turning it on. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
+
 ## Tools, images and JSON schema (SPEC-002)
 
 `POST /api/ai/generate` also accepts, all optional and additive (text-only callers are unchanged):

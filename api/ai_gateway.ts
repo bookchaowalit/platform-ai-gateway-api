@@ -106,6 +106,13 @@ export interface AiGatewayStatus {
   rate_cards_configured: boolean;
   models: Record<AiProfile, string | null>;
   fallback_models: Record<AiProfile, string | null>;
+  /** SPEC-005: a second OpenAI-compatible provider for the fallback model. URL and key are never shown. */
+  fallback_provider: {
+    configured: boolean;
+    name: string | null;
+    base_url_configured: boolean;
+    api_key_configured: boolean;
+  };
   request_options: {
     token_param: AiTokenParam | null;
     send_temperature: boolean | null;
@@ -184,10 +191,24 @@ interface GatewayConfig {
   subjectModels: SubjectModels;
   fallbackInputRatePer1k: number | null;
   fallbackOutputRatePer1k: number | null;
+  /** SPEC-005: where the fallback model is called; the primary target when no second provider is set. */
+  fallbackTarget: ProviderTarget;
   tokenParam: AiTokenParam;
   sendTemperature: boolean;
   reasoningEffort: string | null;
   errorCostPolicy: AiErrorCostPolicy;
+}
+
+interface ProviderTarget {
+  name: string;
+  baseUrl: URL;
+  apiKey: string;
+  tokenParam: AiTokenParam;
+  sendTemperature: boolean;
+  /** null = no default effort; 'omit' = never send reasoning_effort, not even the caller's. */
+  reasoningEffort: string | null;
+  /** True when this target is a different provider from the primary one. */
+  secondProvider: boolean;
 }
 
 interface RequestOptions {
@@ -379,6 +400,51 @@ function validateBaseUrl(raw: string, env: NodeJS.ProcessEnv): URL {
   return parsed;
 }
 
+const FALLBACK_PROVIDER_INVALID = 'AI fallback provider configuration is invalid';
+
+function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fallbacks: Record<AiProfile, string | null>): ProviderTarget {
+  const rawBaseUrl = (env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim();
+  if (!rawBaseUrl) return primary;
+  const invalid = () => new AiGatewayError(503, FALLBACK_PROVIDER_INVALID);
+  let baseUrl: URL;
+  try { baseUrl = validateBaseUrl(rawBaseUrl, env); } catch { throw invalid(); }
+  const local = baseUrl.hostname === 'localhost' || baseUrl.hostname === '127.0.0.1' || baseUrl.hostname === '::1';
+  const apiKey = (env.AI_GATEWAY_FALLBACK_API_KEY || '').trim();
+  if (!apiKey && (!local || env.NODE_ENV === 'production')) throw invalid();
+  // A second provider with no fallback model would never be used: refuse it rather than look protected.
+  if (!fallbacks.fast && !fallbacks.balanced && !fallbacks.quality) throw invalid();
+  const rawTokenParam = (env.AI_GATEWAY_FALLBACK_TOKEN_PARAM || '').trim();
+  if (rawTokenParam && rawTokenParam !== 'max_tokens' && rawTokenParam !== 'max_completion_tokens') throw invalid();
+  const rawTemperature = (env.AI_GATEWAY_FALLBACK_SEND_TEMPERATURE || '').trim().toLowerCase();
+  let sendTemperature = primary.sendTemperature;
+  if (['1', 'true', 'yes', 'on'].includes(rawTemperature)) sendTemperature = true;
+  else if (['0', 'false', 'no', 'off'].includes(rawTemperature)) sendTemperature = false;
+  else if (rawTemperature) throw invalid();
+  const rawEffort = (env.AI_GATEWAY_FALLBACK_REASONING_EFFORT || '').trim().toLowerCase();
+  if (rawEffort && !/^[a-z]{1,16}$/.test(rawEffort)) throw invalid();
+  return {
+    name: safeName(env.AI_GATEWAY_FALLBACK_PROVIDER_NAME, 'fallback-provider'),
+    baseUrl,
+    apiKey,
+    tokenParam: (rawTokenParam || primary.tokenParam) as AiTokenParam,
+    sendTemperature,
+    reasoningEffort: rawEffort || primary.reasoningEffort,
+    secondProvider: true,
+  };
+}
+
+export function fallbackProviderConfigError(env: NodeJS.ProcessEnv): string | null {
+  if (!(env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim()) return null;
+  try {
+    const options = readRequestOptions(env);
+    const primary: ProviderTarget = { name: 'primary', baseUrl: new URL('http://127.0.0.1/'), apiKey: '', tokenParam: options.tokenParam, sendTemperature: options.sendTemperature, reasoningEffort: options.reasoningEffort, secondProvider: false };
+    readFallbackTarget(env, primary, fallbackModels(env));
+    return null;
+  } catch {
+    return FALLBACK_PROVIDER_INVALID;
+  }
+}
+
 function readConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const provider = (env.AI_GATEWAY_PROVIDER || '').trim();
   if (provider !== 'openai-compatible') {
@@ -421,10 +487,20 @@ function readConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   }
   const options = readRequestOptions(env);
   const subjectModels = readSubjectModels(env);
+  const providerName = safeName(env.AI_GATEWAY_PROVIDER_NAME, 'openai-compatible');
+  const fallbackTarget = readFallbackTarget(env, {
+    name: providerName,
+    baseUrl,
+    apiKey,
+    tokenParam: options.tokenParam,
+    sendTemperature: options.sendTemperature,
+    reasoningEffort: options.reasoningEffort,
+    secondProvider: false,
+  }, fallbacks);
 
   return {
     provider: 'openai-compatible',
-    providerName: safeName(env.AI_GATEWAY_PROVIDER_NAME, 'openai-compatible'),
+    providerName,
     baseUrl,
     apiKey,
     models,
@@ -446,6 +522,7 @@ function readConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
     subjectModels,
     fallbackInputRatePer1k,
     fallbackOutputRatePer1k,
+    fallbackTarget,
     ...options,
   };
 }
@@ -474,6 +551,12 @@ export function getAiGatewayStatus(env: NodeJS.ProcessEnv = process.env, subject
       quality: ownModels.quality?.model ?? (modelName(env.AI_GATEWAY_MODEL_QUALITY, defaultModel) || null),
     },
     fallback_models: safeStatusValue<Record<AiProfile, string | null>>(() => fallbackModels(env), { fast: null, balanced: null, quality: null }),
+    fallback_provider: {
+      configured: Boolean((env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim()) && fallbackProviderConfigError(env) === null,
+      name: (env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim() ? safeName(env.AI_GATEWAY_FALLBACK_PROVIDER_NAME, 'fallback-provider') : null,
+      base_url_configured: Boolean((env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim()),
+      api_key_configured: Boolean((env.AI_GATEWAY_FALLBACK_API_KEY || '').trim()),
+    },
     request_options: (() => {
       const options = safeStatusValue<RequestOptions | null>(() => readRequestOptions(env), null);
       return {
@@ -756,13 +839,14 @@ function costFor(inputTokens: number, outputTokens: number, inputRate: number | 
   return Number(((inputTokens * inputRate + outputTokens * outputRate) / 1000).toFixed(8));
 }
 
-async function callProvider(config: GatewayConfig, request: ValidatedRequest, model: string): Promise<AttemptSuccess | AttemptFailure> {
+async function callProvider(config: GatewayConfig, target: ProviderTarget, request: ValidatedRequest, model: string): Promise<AttemptSuccess | AttemptFailure> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+  if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
   const body: Record<string, unknown> = { model, messages: request.messages, stream: false };
-  body[config.tokenParam] = request.maxOutputTokens;
-  if (config.sendTemperature) body.temperature = request.temperature;
-  const reasoningEffort = request.reasoningEffort ?? config.reasoningEffort;
+  body[target.tokenParam] = request.maxOutputTokens;
+  if (target.sendTemperature) body.temperature = request.temperature;
+  // SPEC-005 AC-05: 'omit' drops reasoning_effort for a provider that rejects it.
+  const reasoningEffort = target.reasoningEffort === 'omit' ? null : request.reasoningEffort ?? target.reasoningEffort;
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
   if (request.responseFormat === 'json_object') body.response_format = { type: 'json_object' };
   if (request.jsonSchemaFormat) body.response_format = request.jsonSchemaFormat;
@@ -778,7 +862,7 @@ async function callProvider(config: GatewayConfig, request: ValidatedRequest, mo
   let payload: any;
   try {
     try {
-      providerResponse = await fetch(endpoint(config.baseUrl), {
+      providerResponse = await fetch(endpoint(target.baseUrl), {
         method: 'POST',
         headers,
         signal: controller.signal,
@@ -894,19 +978,31 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
   };
   const sharedEstimateFor = (fallback: boolean) => sharedCostFor(estimatedInputTokens, request.maxOutputTokens, fallback);
 
+  const providerFor = (fallback: boolean) => fallback ? config.fallbackTarget.name : config.providerName;
+
   const reserve = async (model: string, fallback: boolean): Promise<(() => void) | undefined> => {
     try {
       return options.budgetGuard ? await options.budgetGuard.reserve(estimateFor(fallback)) : undefined;
     } catch (error) {
       if (error instanceof AiBudgetError) {
-        throw new AiGatewayError(429, 'AI monthly budget guard denied the request', telemetryForError(runId, request, config.providerName, model, roundedLatency(started), 'budget_exceeded', error.reason));
+        throw new AiGatewayError(429, 'AI monthly budget guard denied the request', telemetryForError(runId, request, providerFor(fallback), model, roundedLatency(started), 'budget_exceeded', error.reason));
       }
       throw error;
     }
   };
 
+  const primaryTarget: ProviderTarget = {
+    name: config.providerName,
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
+    tokenParam: config.tokenParam,
+    sendTemperature: config.sendTemperature,
+    reasoningEffort: config.reasoningEffort,
+    secondProvider: false,
+  };
+
   const failureTelemetry = (id: string, failure: AttemptFailure, fallback: boolean, latencyMs: number, extra: AiTelemetryEvent['metadata'] = {}): AiTelemetryEvent => {
-    const event = telemetryForError(id, request, config.providerName, failure.model, latencyMs, 'error', failure.errorClass);
+    const event = telemetryForError(id, request, providerFor(fallback), failure.model, latencyMs, 'error', failure.errorClass);
     if (config.errorCostPolicy === 'bounded') event.estimated_cost_usd = failure.httpRejected ? 0 : estimateFor(fallback);
     event.metadata = { ...event.metadata, profile: request.profile, error_cost_policy: config.errorCostPolicy, ...subjectModelMetadata, ...extra };
     return event;
@@ -922,9 +1018,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
   let sharedReservation: AiAttemptReservation | undefined;
   try {
     sharedReservation = await options.attemptAdmission?.reserve(sharedEstimateFor(false));
-    let outcome = await callProvider(config, request, primaryModel);
+    let outcome = await callProvider(config, primaryTarget, request, primaryModel);
     let primaryFailure: AttemptFailure | null = null;
-    if (outcome.kind === 'failure' && outcome.retryable && fallbackModel) {
+    // SPEC-005 AC-03: a rejected primary key may still work on a second provider with its own key.
+    const fallbackWorthTrying = outcome.kind === 'failure'
+      && (outcome.retryable || (outcome.errorClass === 'provider_auth' && config.fallbackTarget.secondProvider));
+    if (outcome.kind === 'failure' && fallbackWorthTrying && fallbackModel) {
       primaryFailure = outcome;
       // The failed primary attempt is its own ledger row so its (possibly
       // billed) cost is persisted before the reservation is released.
@@ -942,7 +1041,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         throw error;
       }
       sharedReservation = await options.attemptAdmission?.reserve(sharedEstimateFor(true));
-      outcome = await callProvider(config, request, fallbackModel);
+      outcome = await callProvider(config, config.fallbackTarget, request, fallbackModel);
     }
     const fallbackUsed = primaryFailure !== null;
     const fallbackMetadata: AiTelemetryEvent['metadata'] = fallbackUsed
@@ -977,7 +1076,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       run_id: runId,
       route: request.route,
       prompt_version: request.prompt_version,
-      provider: config.providerName,
+      provider: providerFor(fallbackUsed),
       model,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
@@ -1009,7 +1108,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         status,
         route: request.route,
         prompt_version: request.prompt_version,
-        provider: config.providerName,
+        provider: providerFor(fallbackUsed),
         model,
         fallback_used: fallbackUsed,
         content,

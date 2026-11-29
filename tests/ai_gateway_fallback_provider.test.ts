@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { AiGatewayError, generateAi, getAiGatewayStatus } from '../api/ai_gateway.js';
+import { serviceConfigurationProblems } from '../api/ai-gateway-service/service.js';
+
+// SPEC-005: fallback model on a second OpenAI-compatible provider.
+
+const request = {
+  route: 'api-test',
+  prompt_version: 'gateway-v1',
+  profile: 'fast',
+  privacy_class: 'internal',
+  token_budget: 512,
+  max_output_tokens: 64,
+  messages: [{ role: 'user', content: 'ตอบสั้น ๆ' }],
+};
+
+function env(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: 'test',
+    AI_GATEWAY_PROVIDER: 'openai-compatible',
+    AI_GATEWAY_PROVIDER_NAME: 'primary-provider',
+    AI_GATEWAY_BASE_URL: 'http://127.0.0.1:12345/v1',
+    AI_GATEWAY_API_KEY: 'primary-key',
+    AI_GATEWAY_MODEL: 'test-model',
+    AI_GATEWAY_INPUT_USD_PER_1K: '0.01',
+    AI_GATEWAY_OUTPUT_USD_PER_1K: '0.02',
+    AI_GATEWAY_FALLBACK_MODEL: 'backup-model',
+    AI_GATEWAY_ERROR_COST_POLICY: 'bounded',
+    ...overrides,
+  };
+}
+
+const second = {
+  AI_GATEWAY_FALLBACK_BASE_URL: 'http://127.0.0.1:23456/api/v1',
+  AI_GATEWAY_FALLBACK_API_KEY: 'backup-key',
+  AI_GATEWAY_FALLBACK_PROVIDER_NAME: 'backup-provider',
+};
+
+type Call = { url: string; auth: string | null; body: any };
+
+async function withFetch<T>(primaryStatus: number, run: (calls: Call[]) => Promise<T>): Promise<T> {
+  const originalFetch = globalThis.fetch;
+  const calls: Call[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body));
+    calls.push({ url, auth: headers.get('authorization'), body });
+    if (body.model === 'test-model') return new Response('nope', { status: primaryStatus });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 2 } }), { status: 200 });
+  };
+  try { return await run(calls); } finally { globalThis.fetch = originalFetch; }
+}
+
+test('AC-01 without a second provider the fallback uses the primary URL and key, and 401 is not retried', async () => {
+  await withFetch(500, async (calls) => {
+    const result = await generateAi(request, env());
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, 'http://127.0.0.1:12345/v1/chat/completions');
+    assert.equal(calls[1].auth, 'Bearer primary-key');
+    assert.equal(result.response.provider, 'primary-provider');
+  });
+  await withFetch(401, async (calls) => {
+    await assert.rejects(() => generateAi(request, env()), (error: unknown) => error instanceof AiGatewayError && error.status === 502);
+    assert.equal(calls.length, 1);
+  });
+  assert.equal(getAiGatewayStatus(env()).fallback_provider.configured, false);
+});
+
+test('AC-02 AC-04 a primary 5xx goes to the second provider with its own key and name', async () => {
+  const telemetry: any[] = [];
+  await withFetch(503, async (calls) => {
+    const result = await generateAi(request, env(second), { recordTelemetry: (event) => telemetry.push(event) });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, 'http://127.0.0.1:23456/api/v1/chat/completions');
+    assert.equal(calls[1].auth, 'Bearer backup-key');
+    assert.equal(calls[1].body.model, 'backup-model');
+    assert.equal(result.response.fallback_used, true);
+    assert.equal(result.response.provider, 'backup-provider');
+    assert.equal(result.response.model, 'backup-model');
+  });
+  assert.equal(telemetry.length, 2);
+  assert.equal(telemetry[0].provider, 'primary-provider');
+  assert.equal(telemetry[0].metadata.attempt, 'primary');
+  assert.equal(telemetry[1].provider, 'backup-provider');
+});
+
+test('AC-03 a primary 401/403 is retried on the second provider; a 400 is not', async () => {
+  for (const status of [401, 403]) {
+    await withFetch(status, async (calls) => {
+      const result = await generateAi(request, env(second));
+      assert.equal(calls.length, 2, String(status));
+      assert.equal(result.response.provider, 'backup-provider');
+    });
+  }
+  await withFetch(400, async (calls) => {
+    await assert.rejects(() => generateAi(request, env(second)));
+    assert.equal(calls.length, 1);
+  });
+});
+
+test('AC-04 a failed fallback attempt is reported under the fallback provider name', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('down', { status: 502 });
+  try {
+    await assert.rejects(
+      () => generateAi(request, env(second)),
+      (error: unknown) => error instanceof AiGatewayError && error.telemetry?.provider === 'backup-provider' && error.telemetry?.model === 'backup-model',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('AC-05 fallback request options override or inherit the primary ones', async () => {
+  const base = { AI_GATEWAY_TOKEN_PARAM: 'max_completion_tokens', AI_GATEWAY_SEND_TEMPERATURE: 'false', AI_GATEWAY_REASONING_EFFORT: 'low' };
+  await withFetch(500, async (calls) => {
+    await generateAi(request, env({ ...second, ...base }));
+    assert.equal(calls[1].body.max_completion_tokens, 64);
+    assert.equal('temperature' in calls[1].body, false);
+    assert.equal(calls[1].body.reasoning_effort, 'low');
+  });
+  await withFetch(500, async (calls) => {
+    await generateAi({ ...request, reasoning_effort: 'high' }, env({
+      ...second, ...base,
+      AI_GATEWAY_FALLBACK_TOKEN_PARAM: 'max_tokens',
+      AI_GATEWAY_FALLBACK_SEND_TEMPERATURE: 'true',
+      AI_GATEWAY_FALLBACK_REASONING_EFFORT: 'omit',
+    }));
+    assert.equal(calls[0].body.max_completion_tokens, 64);
+    assert.equal(calls[0].body.reasoning_effort, 'high');
+    assert.equal(calls[1].body.max_tokens, 64);
+    assert.equal('max_completion_tokens' in calls[1].body, false);
+    assert.equal(typeof calls[1].body.temperature, 'number');
+    assert.equal('reasoning_effort' in calls[1].body, false);
+  });
+  await withFetch(500, async (calls) => {
+    await generateAi(request, env({ ...second, ...base, AI_GATEWAY_FALLBACK_REASONING_EFFORT: 'medium' }));
+    assert.equal(calls[1].body.reasoning_effort, 'medium');
+  });
+});
+
+test('AC-06 an incomplete or unsafe second provider refuses startup and fails generate closed', async () => {
+  const bad: NodeJS.ProcessEnv[] = [
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'not a url' },
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'https://u:p@backup.example/v1' },
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'https://backup.example/v1?key=x' },
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'https://backup.example/v1', AI_GATEWAY_FALLBACK_API_KEY: '' },
+    { ...second, AI_GATEWAY_FALLBACK_MODEL: '' },
+    { ...second, AI_GATEWAY_FALLBACK_TOKEN_PARAM: 'tokens' },
+    { ...second, AI_GATEWAY_FALLBACK_SEND_TEMPERATURE: 'maybe' },
+    { ...second, AI_GATEWAY_FALLBACK_REASONING_EFFORT: 'HIGH!' },
+  ];
+  for (const overrides of bad) {
+    const e = env(overrides);
+    assert.ok(serviceConfigurationProblems(e).includes('AI fallback provider configuration is invalid'), JSON.stringify(overrides));
+    assert.equal(getAiGatewayStatus(e).configured, false, JSON.stringify(overrides));
+    await withFetch(500, async (calls) => {
+      await assert.rejects(() => generateAi(request, e), (error: unknown) => error instanceof AiGatewayError && error.status === 503);
+      assert.equal(calls.length, 0);
+    });
+  }
+  const insecure = env({ ...second, NODE_ENV: 'production', AI_GATEWAY_BASE_URL: 'https://primary.example/v1', AI_GATEWAY_FALLBACK_BASE_URL: 'http://backup.example/v1' });
+  assert.ok(serviceConfigurationProblems(insecure).includes('AI fallback provider configuration is invalid'));
+  assert.equal(serviceConfigurationProblems(env(second)).includes('AI fallback provider configuration is invalid'), false);
+  assert.equal(serviceConfigurationProblems(env()).includes('AI fallback provider configuration is invalid'), false);
+});
+
+test('AC-07 private data still needs the fallback attestation before reaching the second provider', async () => {
+  const privateEnv = env({
+    ...second,
+    AI_GATEWAY_PRIVATE_ROUTES_JSON: JSON.stringify({ 'meeting-minutes': ['api-test'] }),
+    AI_GATEWAY_PROVIDER_PRIVATE_DATA_ATTESTED: 'true',
+  });
+  const privateRequest = { ...request, privacy_class: 'private' };
+  await withFetch(500, async (calls) => {
+    await assert.rejects(() => generateAi(privateRequest, privateEnv, { privateRouteSubject: 'meeting-minutes' }));
+    assert.equal(calls.length, 1);
+  });
+  await withFetch(500, async (calls) => {
+    const result = await generateAi(privateRequest, { ...privateEnv, AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED: 'true' }, { privateRouteSubject: 'meeting-minutes' });
+    assert.equal(calls.length, 2);
+    assert.equal(result.response.provider, 'backup-provider');
+  });
+});
+
+test('AC-08 status reports the second provider without its URL or key', () => {
+  const status = getAiGatewayStatus(env(second));
+  assert.deepEqual(status.fallback_provider, {
+    configured: true,
+    name: 'backup-provider',
+    base_url_configured: true,
+    api_key_configured: true,
+  });
+  const text = JSON.stringify(status);
+  assert.equal(text.includes('23456'), false);
+  assert.equal(text.includes('backup-key'), false);
+});
