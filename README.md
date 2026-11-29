@@ -212,6 +212,12 @@ until the owner approves the provider and its terms; the researched prices (sour
 `AI_GATEWAY_MEDIA_PROVIDERS` (its `credential_env` is a label the gateway never reads) and deploying the worker with
 the binding. OpenAI stays first in every image profile.
 
+**Deploy order for this release: gateway first, then the worker.** The worker reports the new final codes
+(`provider_rejected`, `storage_error`, and `timeout` from adapters); a gateway that does not know a code answers 400
+`unknown_error_code`, and the worker then re-reports once as `provider_error` with the same charged / not-charged flag
+(logged as `media-worker: gateway refused error_code …`), so a result is never lost if the order slips. A fallback
+re-checks the caller's `params` (opened from the payload) against each candidate's current `extra_params`.
+
 ## Staged shared admission
 
 The default production behavior remains unchanged. Explicit workspace JWT and

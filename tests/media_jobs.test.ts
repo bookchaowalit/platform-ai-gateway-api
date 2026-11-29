@@ -1096,3 +1096,54 @@ test('Codex: a registry whose root is JSON null keeps media off with a reported 
   assert.equal(refused.status, 503);
   await ok.jobs.housekeeping();
 });
+
+test('Codex: the fallback decision is durable with the failure: a rolled-back report decides nothing, its redelivery decides once', async () => {
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body(), {});
+  const id = h.sent[0].attempt_id;
+  const lease = (await startLease(h)).body as { lease_id: string };
+  await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 1, state: 'submit_started' });
+  // The fallback write fails: the whole report (settlement, ledger row, decision) rolls back together.
+  h.store.db.exec("CREATE TRIGGER boom BEFORE INSERT ON media_attempt_fallbacks BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  const failure = { lease_id: lease.lease_id, report_seq: 2, state: 'failed', error_code: 'provider_error' };
+  await assert.rejects(h.jobs.report(id, failure), /boom/);
+  assert.equal(attemptRow(h, id).status, 'submit_started', 'the failure is not half-applied');
+  assert.equal(count(h, "SELECT COUNT(*) AS n FROM ai_run_telemetry WHERE route = 'media.image'"), 0);
+  assert.equal(h.sent.length, 1);
+  h.store.db.exec('DROP TRIGGER boom');
+  // The worker redelivers the same report (same report_seq): applied once, one decision, one fallback.
+  assert.equal((await h.jobs.report(id, failure)).status, 200);
+  assert.equal((await h.jobs.report(id, failure)).status, 409);
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempt_fallbacks'), 1);
+  assert.equal(count(h, "SELECT COUNT(*) AS n FROM ai_run_telemetry WHERE route = 'media.image'"), 1);
+  assert.equal(h.sent.length, 2);
+});
+
+test('Codex: fallback candidates are checked against the CURRENT registry allow-list for the caller params', async () => {
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body({ params: { seed: 5 } }), {});
+  // After create: b-photo now allows seed, c-photo no longer does.
+  const later = fallbackRegistry();
+  later.models['b-photo'].extra_params = { seed: { type: 'integer', min: 0, max: 100 } };
+  later.models['c-photo'].extra_params = {};
+  reopen(h, later);
+  await failFirst(h, 'provider_error');
+  assert.equal(attemptRow(h, h.sent[1].attempt_id).model_id, 'b-photo');
+  // Neither allows it any more: no fallback.
+  const none = fallbackHarness();
+  await none.jobs.create(caller, body({ params: { seed: 5 } }), {});
+  const stricter = fallbackRegistry();
+  stricter.models['c-photo'].extra_params = {};
+  reopen(none, stricter);
+  await failFirst(none, 'provider_error');
+  assert.equal(none.sent.length, 1);
+  assert.equal((none.store.db.prepare('SELECT outcome FROM media_attempt_fallbacks').get() as { outcome: string }).outcome, 'no_candidate');
+});
+
+test('Codex: an unknown error code is a 400 with detail unknown_error_code (lets a newer worker re-report)', async () => {
+  const h = harness();
+  await h.jobs.create(caller, body(), {});
+  const lease = (await startLease(h)).body as { lease_id: string };
+  const refused = await h.jobs.report(h.sent[0].attempt_id, { lease_id: lease.lease_id, report_seq: 1, state: 'failed', error_code: 'made_up' });
+  assert.deepEqual([refused.status, (refused.body as { detail: string }).detail], [400, 'unknown_error_code']);
+});

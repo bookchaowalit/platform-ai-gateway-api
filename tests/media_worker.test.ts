@@ -552,7 +552,7 @@ test('SPEC-003 Workers AI adapter refuses unsupported jobs before calling the mo
   }
   assert.equal(called, 0);
   const slow = createWorkersAiImagesAdapter({ ai: { run: () => new Promise(() => undefined) }, timeoutMs: 5 });
-  await assert.rejects(slow.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'provider_error' && error.charged === undefined);
+  await assert.rejects(slow.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'timeout' && error.charged === undefined);
 });
 
 test('SPEC-003 worker registers workers-ai-images from the AI binding and stores its JPEG with the real content type', async () => {
@@ -585,4 +585,56 @@ test('SPEC-003 §4.5 the worker never swaps formats: a JPEG for a png request is
   const reports = gw.calls.filter((c) => c.path.endsWith('/report')).map((c) => [c.body.state, c.body.error_code]);
   assert.deepEqual(reports, [['submit_started', undefined], ['failed', 'invalid_response']]);
   assert.equal(objects.size, 0);
+});
+
+test('Codex: a Workers AI 5xx is an unknown, charged provider_error even when its text looks like a refusal', async () => {
+  for (const message of ['3040: out of capacity MARKER', 'Forbidden upstream MARKER', 'internal error']) {
+    const adapter = createWorkersAiImagesAdapter({ ai: { run: async () => { throw Object.assign(new Error(message), { status: 503 }); } } });
+    await assert.rejects(adapter.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'provider_error' && error.charged === undefined, message);
+  }
+});
+
+test('Codex: OpenAI timeouts (request or 200 body) are `timeout`, unknown outcome; malformed 200 JSON stays invalid_response', async () => {
+  const job = { provider_model: 'm', mapped_params: {}, kind: 'image' as const, units: 1, payload: { prompt: 'p', format: 'png', n: 1, params: {} }, idempotency_key: 'a' };
+  const timeoutError = () => Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
+  const bodyTimesOut = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => ({ ok: true, status: 200, json: async () => { throw timeoutError(); } }) as unknown as Response) as typeof fetch });
+  await assert.rejects(bodyTimesOut.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'timeout' && error.charged === undefined);
+  const requestTimesOut = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => { throw timeoutError(); }) as typeof fetch });
+  await assert.rejects(requestTimesOut.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'timeout' && error.charged === undefined);
+  const malformed = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => new Response('{not json', { status: 200 })) as typeof fetch });
+  await assert.rejects(malformed.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'invalid_response');
+});
+
+test('Codex: rollout safety: an older gateway refusing a new error code gets one legacy re-report with the same charge flag', async () => {
+  const warn = mock.method(console, 'warn', () => undefined);
+  try {
+    for (const [code, makeAdapter, legacyCharged] of [
+      ['provider_rejected', () => ({ supportsIdempotency: false, submit: async () => { throw new AdapterError('provider_rejected', false); } }), false],
+      ['storage_error', () => fakeAdapter(async () => [PNG]), undefined],
+    ] as const) {
+      const bucket = code === 'storage_error' ? { MEDIA_BUCKET: { put: async () => { throw new Error('r2 down'); } } } : {};
+      const { env: e } = env(bucket);
+      // An older gateway: it knows only the legacy codes.
+      const gw = gateway((path, body) => {
+        if (path.endsWith('/lease')) return { status: 200, body: leaseBody() };
+        if (body.state === 'failed' && (body.error_code === 'provider_rejected' || body.error_code === 'storage_error')) return { status: 400, body: { error: 'invalid_request' } };
+        return { status: 200, body: { ok: true } };
+      });
+      const b = batch([await signedMessage()]);
+      await handleQueue(b.value, e, { fetch: gw.fetchImpl, adapters: { fake: makeAdapter() as MediaAdapter } });
+      const failed = gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').map((c) => c.body);
+      assert.deepEqual(failed.map((r) => [r.error_code, r.provider_charged]), [[code, legacyCharged], ['provider_error', legacyCharged]], code);
+      assert.ok(failed[1].report_seq > failed[0].report_seq);
+      assert.deepEqual(b.acked, [0]);
+    }
+    assert.ok(warn.mock.calls.every((call) => !/MARKER|a red square/.test(String(call.arguments[0]))));
+    assert.equal(warn.mock.calls.length, 2);
+    // A current gateway takes the new code the first time: no second report.
+    const { env: e } = env();
+    const gw = gateway((path) => (path.endsWith('/lease') ? { status: 200, body: leaseBody() } : { status: 200, body: { ok: true } }));
+    await handleQueue(batch([await signedMessage()]).value, e, { fetch: gw.fetchImpl, adapters: { fake: { supportsIdempotency: false, submit: async () => { throw new AdapterError('provider_rejected', false); } } } });
+    assert.equal(gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').length, 1);
+  } finally {
+    warn.mock.restore();
+  }
 });

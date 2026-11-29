@@ -4,7 +4,7 @@
 -- One row per request created after this migration: what a fallback needs to re-route without the payload.
 CREATE TABLE IF NOT EXISTS media_request_routes (
     request_id TEXT PRIMARY KEY,
-    -- {kind, profile, models, aspect, resolution, n, seconds, privacy_class, eligible: [model ids whose params fit]}
+    -- {kind, profile, models, aspect, resolution, n, seconds, format, privacy_class}; the params stay in the payload
     route_json TEXT NOT NULL,
     -- Request-level final error when no attempt carries it (budget_exceeded: the fallback could not be reserved).
     error_code TEXT,

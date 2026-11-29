@@ -59,7 +59,15 @@ export interface MessageBatchLike<T> {
  * `single` request to the next model. provider_rejected (auth, permission, not found and other final
  * 4xx) and the rest are final.
  */
-export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response';
+export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response' | 'timeout';
+
+/**
+ * Codes a gateway older than the fallback release does not know, with the legacy code it does. Deploy
+ * order is gateway first, then worker; if the worker still meets an older gateway, a refused report is
+ * sent once more with the legacy code so the paid outcome is never lost. provider_rejected keeps its
+ * not-charged flag; storage_error stays charged (the paid call happened).
+ */
+const LEGACY_ERROR_CODES: Record<string, string> = { provider_rejected: 'provider_error', storage_error: 'provider_error' };
 
 export class AdapterError extends Error {
   /** false when the provider refused the job (nothing generated or billed); undefined when unknown. */
@@ -265,6 +273,18 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     }
   };
 
+  const reportFailed = async (code: string, notCharged = false) => {
+    const body = { state: 'failed', error_code: code, ...(notCharged ? { provider_charged: false } : {}) };
+    const sent = await report(body);
+    const legacy = LEGACY_ERROR_CODES[code];
+    if (legacy && sent.status === 400 && (sent.body.detail === 'unknown_error_code' || sent.body.error === 'invalid_request')) {
+      // Fixed text only: no prompt, no provider text.
+      console.warn(`media-worker: gateway refused error_code ${code}; re-reported as ${legacy}`);
+      return report({ ...body, error_code: legacy });
+    }
+    return sent;
+  };
+
   if (message.reason !== 'start') return 'ack'; // poll / webhook / cancel paths are P2
   const adapter = deps.adapters[attempt.adapter];
   if (!adapter || !granted.payload) {
@@ -308,7 +328,7 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
       outputs = result.outputs;
     } catch (error) {
       const notCharged = error instanceof AdapterError && error.charged === false;
-      await report({ state: 'failed', error_code: error instanceof AdapterError ? error.code : 'provider_error', ...(notCharged ? { provider_charged: false } : {}) });
+      await reportFailed(error instanceof AdapterError ? error.code : 'provider_error', notCharged);
       return 'ack';
     }
 
@@ -337,7 +357,7 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     } catch {
       // Storage failed after a paid generation: report it (the reservation settles), never re-run the call,
       // and never on another model either: storage_error is final.
-      await report({ state: 'failed', error_code: 'storage_error' });
+      await reportFailed('storage_error');
       return 'ack';
     }
     // Keep the result durable whenever the gateway did not take it (outage, or a lease that expired while

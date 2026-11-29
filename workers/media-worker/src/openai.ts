@@ -12,6 +12,11 @@ const ENDPOINT = 'https://api.openai.com/v1/images/generations';
 const TIMEOUT_MS = 120_000;
 const PARAM_KEYS = new Set(['background']);
 
+function isAbort(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
 function decodeBase64(value: string): Uint8Array {
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
@@ -43,13 +48,17 @@ export function createOpenAiImagesAdapter(options: { apiKey: string; fetchImpl?:
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(TIMEOUT_MS),
         });
-      } catch {
-        throw new AdapterError('provider_error');
+      } catch (error) {
+        // A timeout may have left a job running and billed: unknown outcome, retryable.
+        throw new AdapterError(isAbort(error) ? 'timeout' : 'provider_error');
       }
       let parsed: unknown;
       try {
         parsed = await response.json();
-      } catch {
+      } catch (error) {
+        // The body stream timing out (or aborting) after a 200 is an unknown outcome (`timeout`, charged);
+        // only a body that arrived and is not JSON is a bad response.
+        if (isAbort(error) && response.ok) throw new AdapterError('timeout');
         parsed = undefined;
       }
       if (!response.ok) {
