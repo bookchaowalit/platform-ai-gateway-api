@@ -1125,8 +1125,9 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     const usage: AiUsage = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens, source: totalTokens === null ? 'unavailable' : 'provider' };
     // SPEC-005 AC-10: a second provider that omits usage is charged the reserved worst case under
     // "bounded", so one unmetered row cannot make the budget guard refuse every later call.
+    // A probe is billed the same way on any provider: one unmetered probe row must never lock the budget.
     const usageEstimated = (inputTokens === null || outputTokens === null)
-      && fallbackUsed && config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded';
+      && fallbackUsed && (options.fallbackProbe || (config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded'));
     // Keep whatever the provider did report; fill only the missing side, from total_tokens when it is
     // consistent, else with the reserved worst case for that side.
     const inputFromTotal = inputTokens === null && totalTokens !== null && outputTokens !== null && totalTokens >= outputTokens;
@@ -1171,12 +1172,17 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       },
     };
     record(telemetry);
-    // Shared admission settles known usage. For an estimated second-provider row it settles the same
-    // billed amount the telemetry records (reported side + derived or worst-case missing side), which
-    // can exceed the reservation when the reported side alone is larger than the estimate.
+    // Shared admission settles known usage. For an estimated row it settles the same billed amount the
+    // telemetry records (unrounded): reported side + derived or worst-case missing side, which can exceed
+    // the reservation when the reported side alone is larger than the estimate.
+    // Total-only usage is settled with the same higher-rate pricing the telemetry uses.
+    const higherRate = Math.max(...ratesFor(true).map((rate) => rate ?? 0));
     await sharedReservation?.settle(inputTokens !== null && outputTokens !== null
       ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
-      : usageEstimated ? sharedCostFor(billedInput, billedOutput, true) : null);
+      : !usageEstimated ? null
+        : inputTokens === null && outputTokens === null && totalTokens !== null
+          ? (totalTokens * higherRate) / 1000
+          : sharedCostFor(billedInput, billedOutput, true));
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,

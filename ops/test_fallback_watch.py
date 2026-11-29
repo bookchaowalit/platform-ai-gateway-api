@@ -33,7 +33,8 @@ def status_with(*events, last_24h=None):
 
 
 def fake_opener(routes, sent):
-    def opener(request, timeout=60):  # noqa: ARG001
+    def opener(request, timeout=60):
+        sent.append(("timeout", timeout))
         url = request.full_url
         for suffix, reply in routes.items():
             if url.endswith(suffix):
@@ -48,14 +49,14 @@ def fake_opener(routes, sent):
     return opener
 
 
-def run(fn, routes, **kwargs):
+def run(fn, routes, keep_timeouts=False, **kwargs):
     sent = []
     out = io.StringIO()
     with mock.patch.dict(os.environ, ENV, clear=False), \
          mock.patch.object(fw._OPENER, "open", fake_opener(routes, sent)), \
          redirect_stdout(out), redirect_stderr(out):
         rc = fn(**kwargs)
-    return rc, sent, out.getvalue()
+    return rc, (sent if keep_timeouts else [s for s in sent if s[0] != "timeout"]), out.getvalue()
 
 
 class Window(unittest.TestCase):
@@ -99,6 +100,12 @@ class AlertText(unittest.TestCase):
         events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
         self.assertIn("50+ ครั้ง", fw.alert_text(status_with(*events), NOW) or "")
 
+    def test_a_failed_run_behind_a_burst_still_escalates(self):
+        events = [("2026-11-29 13:20:00", "network_error", True)] + [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
+        text = fw.alert_text(status_with(*events), NOW) or ""
+        self.assertIn("🚨", text)
+        self.assertIn("51+ ครั้ง", text)
+
     def test_unknown_reason_is_shown_raw(self):
         self.assertIn("weird_class", fw.alert_text(status_with(("2026-11-29 14:00:00", "weird_class", False)), NOW) or "")
 
@@ -136,8 +143,10 @@ class Activity(unittest.TestCase):
 class Probe(unittest.TestCase):
     def test_probe_ok_sends_nothing(self):
         reply = {"ok": True, "provider": "groq", "model": "m", "fallback_used": True, "answered": True}
-        rc, sent, output = run(fw.probe, {"/api/ai/fallback-probe": reply})
+        rc, sent, output = run(fw.probe, {"/api/ai/fallback-probe": reply}, keep_timeouts=True)
         self.assertEqual(rc, 0)
+        self.assertIn(("timeout", 150), sent)
+        sent = [s for s in sent if s[0] != "timeout"]
         self.assertEqual([s[0] for s in sent], ["/api/ai/fallback-probe"])
         self.assertEqual(sent[0][3], "POST")
         self.assertIn("fallback probe ok", output)

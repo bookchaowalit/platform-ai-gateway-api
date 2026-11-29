@@ -51,3 +51,13 @@ test('fallback_activity leaves out probe rows', () => {
   assert.deepEqual(fallbackActivity(store.db).recent, []);
   store.close();
 });
+
+test('recent keeps failed fallbacks behind a burst of answered ones, and same-second runs apart', () => {
+  const store = openTelemetryStore(':memory:', loadTelemetryMigration({}));
+  store.record(event('f', { fallback_used: true, primary_error_class: 'network_error' }, 'error'));
+  for (let i = 0; i < 60; i += 1) store.record(event(`ok${i}`, { fallback_used: true, primary_error_class: 'network_error' }));
+  const activity = fallbackActivity(store.db);
+  assert.equal(activity.recent.length, 51);
+  assert.equal(activity.recent.filter((e) => e.failed).length, 1);
+  store.close();
+});

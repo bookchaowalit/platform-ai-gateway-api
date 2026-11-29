@@ -149,8 +149,8 @@ export interface FallbackActivity {
   /** Why the primary failed on that newest run (an error class such as provider_auth), or null. */
   last_primary_error_class: string | null;
   /**
-   * The newest fallback runs of the last 24 hours (at most 50), oldest first, so a watcher can read
-   * exactly the window since its previous scheduled run instead of a sliding hour.
+   * Fallback runs of the last 24 hours, oldest first: the newest 50 plus the newest 50 failed ones, so
+   * a watcher can read the window since its previous scheduled run instead of a sliding hour.
    */
   recent: Array<{ at: string; primary_error_class: string | null; failed: boolean }>;
 }
@@ -176,11 +176,21 @@ export function fallbackActivity(db: DatabaseSync): FallbackActivity {
     FROM ai_run_telemetry
     WHERE ${FALLBACK_ROWS}
   `).get() as { last_1h: number; last_1h_failed: number; last_24h: number; last_at: string | null };
+  // The newest 50 runs, plus the newest 50 failed ones, so a burst of answered fallbacks never hides
+  // a run where the fallback failed too.
   const rows = db.prepare(`
-    SELECT created_at AS at, json_extract(metadata_json, '$.primary_error_class') AS error_class, status
-    FROM ai_run_telemetry
-    WHERE ${FALLBACK_ROWS}
-    ORDER BY created_at DESC, rowid DESC LIMIT 50
+    SELECT rid, at, error_class, status FROM (
+      SELECT rowid AS rid, created_at AS at, json_extract(metadata_json, '$.primary_error_class') AS error_class, status
+      FROM ai_run_telemetry WHERE ${FALLBACK_ROWS}
+      ORDER BY created_at DESC, rowid DESC LIMIT 50
+    )
+    UNION
+    SELECT rid, at, error_class, status FROM (
+      SELECT rowid AS rid, created_at AS at, json_extract(metadata_json, '$.primary_error_class') AS error_class, status
+      FROM ai_run_telemetry WHERE ${FALLBACK_ROWS} AND status = 'error'
+      ORDER BY created_at DESC, rowid DESC LIMIT 50
+    )
+    ORDER BY at DESC, rid DESC
   `).all() as Array<{ at: string; error_class: unknown; status: string }>;
   const recent = rows.reverse().map((row) => ({ at: row.at, primary_error_class: safeClass(row.error_class), failed: row.status === 'error' }));
   return {

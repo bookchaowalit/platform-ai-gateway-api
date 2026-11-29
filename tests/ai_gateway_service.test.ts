@@ -849,3 +849,20 @@ test('fallback probe reports a budget refusal as such, and ignores a subject mod
     await close(upstream.server);
   }
 });
+
+test('fallback probe uses a profile that has a fallback model and stays inside the token limits', async () => {
+  const upstream = await startUpstream((body, res) => json(res, 200, okCompletion(body.model)));
+  try {
+    const gateway = await startGateway(gatewayEnv(upstream.url, { AI_GATEWAY_FALLBACK_MODEL_BALANCED: 'backup-balanced', AI_GATEWAY_MAX_OUTPUT_TOKENS: '128' }));
+    try {
+      const response = await fetch(`${gateway.url}/api/ai/fallback-probe`, { method: 'POST', headers: { Authorization: `Bearer ${PROBE_TOKEN}` } });
+      assert.equal(response.status, 200);
+      assert.equal(asAny(await response.json()).model, 'backup-balanced');
+      assert.ok(upstream.calls[0].body.max_completion_tokens <= 128);
+    } finally {
+      await gateway.stop();
+    }
+  } finally {
+    await close(upstream.server);
+  }
+});
