@@ -1,14 +1,21 @@
 """Tests for ops/fallback_watch.py (stdlib unittest): python3 -m unittest ops/test_fallback_watch.py"""
+import datetime as dt
 import io
 import json
 import os
 import sys
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import fallback_watch as fw  # noqa: E402
+
+UTC = dt.timezone.utc
+ENV = {"GATEWAY_STATUS_TOKEN": "t0k", "TELEGRAM_BOT_TOKEN": "bot", "TELEGRAM_CHAT_ID": "42"}
+GROQ = {"configured": True, "name": "groq"}
+NOW = dt.datetime(2026, 11, 29, 14, 12, 30, tzinfo=UTC)
 
 
 class FakeResponse(io.BytesIO):
@@ -19,12 +26,21 @@ class FakeResponse(io.BytesIO):
         return None
 
 
-def fake_urlopen(status_body, sent):
-    def opener(request, timeout=30):  # noqa: ARG001
+def status_with(*events, last_24h=None):
+    return {"fallback_provider": GROQ,
+            "fallback_activity": {"last_1h": len(events), "last_24h": last_24h if last_24h is not None else len(events),
+                                  "recent": [{"at": at, "primary_error_class": cls, "failed": failed} for at, cls, failed in events]}}
+
+
+def fake_opener(routes, sent):
+    def opener(request, timeout=60):  # noqa: ARG001
         url = request.full_url
-        if url.endswith("/api/ai/status"):
-            sent.append(("status", request.get_header("Authorization"), request.get_header("User-agent")))
-            return FakeResponse(json.dumps(status_body).encode())
+        for suffix, reply in routes.items():
+            if url.endswith(suffix):
+                sent.append((suffix, request.get_header("Authorization"), request.get_header("User-agent"), request.get_method()))
+                if isinstance(reply, Exception):
+                    raise reply
+                return FakeResponse(json.dumps(reply).encode())
         if "api.telegram.org" in url:
             sent.append(("telegram", request.data.decode()))
             return FakeResponse(b'{"ok": true}')
@@ -32,65 +48,111 @@ def fake_urlopen(status_body, sent):
     return opener
 
 
-ENV = {"GATEWAY_STATUS_TOKEN": "t0k", "TELEGRAM_BOT_TOKEN": "bot", "TELEGRAM_CHAT_ID": "42"}
+def run(fn, routes, **kwargs):
+    sent = []
+    out = io.StringIO()
+    with mock.patch.dict(os.environ, ENV, clear=False), \
+         mock.patch.object(fw._OPENER, "open", fake_opener(routes, sent)), \
+         redirect_stdout(out), redirect_stderr(out):
+        rc = fn(**kwargs)
+    return rc, sent, out.getvalue()
+
+
+class Window(unittest.TestCase):
+    def test_window_starts_at_the_previous_slot(self):
+        self.assertEqual(fw.window_start(dt.datetime(2026, 11, 29, 11, 15, tzinfo=UTC)), dt.datetime(2026, 11, 29, 10, 12, tzinfo=UTC))
+        self.assertEqual(fw.window_start(dt.datetime(2026, 11, 29, 11, 5, tzinfo=UTC)), dt.datetime(2026, 11, 29, 9, 12, tzinfo=UTC))
+
+    def test_a_late_run_does_not_leave_a_gap(self):
+        # previous run 10:12 (on time), this run 11:17 (late): an event at 10:14 is still reported.
+        now = dt.datetime(2026, 11, 29, 11, 17, tzinfo=UTC)
+        self.assertIsNotNone(fw.alert_text(status_with(("2026-11-29 10:14:00", "network_error", False)), now))
+
+    def test_events_before_the_window_are_not_repeated(self):
+        now = dt.datetime(2026, 11, 29, 11, 12, 30, tzinfo=UTC)
+        self.assertIsNone(fw.alert_text(status_with(("2026-11-29 10:00:00", "network_error", False)), now))
 
 
 class AlertText(unittest.TestCase):
     def test_no_alert_when_quiet(self):
-        self.assertIsNone(fw.alert_text({"last_1h": 0, "last_24h": 5}))
+        self.assertIsNone(fw.alert_text(status_with(last_24h=5), NOW))
 
-    def test_alert_names_the_reason_in_thai(self):
-        text = fw.alert_text({"last_1h": 3, "last_24h": 7, "last_at": "2026-11-29 14:00:00", "last_primary_error_class": "provider_auth"})
-        assert text is not None
-        self.assertIn("3 ครั้ง", text)
+    def test_alert_names_the_provider_and_reason(self):
+        text = fw.alert_text(status_with(("2026-11-29 14:00:00", "provider_auth", False), ("2026-11-29 14:01:00", "provider_auth", False)), NOW) or ""
+        self.assertIn("groq", text)
+        self.assertIn("2 ครั้ง", text)
         self.assertIn("401/403", text)
 
+    def test_no_provider_name_when_not_a_second_provider(self):
+        status = status_with(("2026-11-29 14:00:00", "rate_limited", False))
+        status["fallback_provider"] = {"configured": False, "name": None}
+        text = fw.alert_text(status, NOW) or ""
+        self.assertIn("โมเดลสำรอง", text)
+        self.assertNotIn("groq", text.lower())
+
     def test_failed_fallback_says_no_answer(self):
-        text = fw.alert_text({"last_1h": 2, "last_1h_failed": 2, "last_primary_error_class": "network_error"}) or ""
+        text = fw.alert_text(status_with(("2026-11-29 14:00:00", "network_error", True)), NOW) or ""
         self.assertIn("🚨", text)
         self.assertIn("ไม่ได้คำตอบ", text)
 
-    def test_redirects_are_not_followed(self):
-        handler = fw._NoRedirect()
-        self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+    def test_a_full_recent_list_is_reported_as_a_lower_bound(self):
+        events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
+        self.assertIn("50+ ครั้ง", fw.alert_text(status_with(*events), NOW) or "")
 
     def test_unknown_reason_is_shown_raw(self):
-        self.assertIn("weird_class", fw.alert_text({"last_1h": 1, "last_primary_error_class": "weird_class"}) or "")
+        self.assertIn("weird_class", fw.alert_text(status_with(("2026-11-29 14:00:00", "weird_class", False)), NOW) or "")
 
 
 class Activity(unittest.TestCase):
-    def run_activity(self, body):
-        sent = []
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, ENV, clear=False), \
-             mock.patch.object(fw._OPENER, "open", fake_urlopen(body, sent)), \
-             redirect_stdout(out), redirect_stderr(err):
-            rc = fw.activity()
-        return rc, sent, out.getvalue() + err.getvalue()
-
-    def test_quiet_hour_sends_nothing(self):
-        rc, sent, _ = self.run_activity({"fallback_activity": {"last_1h": 0, "last_24h": 0}})
+    def test_quiet_window_sends_nothing(self):
+        rc, sent, _ = run(fw.activity, {"/api/ai/status": status_with()}, now=NOW)
         self.assertEqual(rc, 0)
-        self.assertEqual([s[0] for s in sent], ["status"])
+        self.assertEqual([s[0] for s in sent], ["/api/ai/status"])
         self.assertEqual(sent[0][1], "Bearer t0k")
         self.assertNotIn("urllib", sent[0][2].lower())  # monitor WAF 403s the default urllib UA
 
-    def test_failover_sends_one_alert(self):
-        rc, sent, output = self.run_activity({"fallback_activity": {"last_1h": 2, "last_24h": 2, "last_primary_error_class": "network_error"}})
+    def test_failover_sends_one_alert_without_printing_secrets(self):
+        rc, sent, output = run(fw.activity, {"/api/ai/status": status_with(("2026-11-29 14:00:00", "network_error", False))}, now=NOW)
         self.assertEqual(rc, 0)
-        self.assertEqual([s[0] for s in sent], ["status", "telegram"])
+        self.assertEqual([s[0] for s in sent], ["/api/ai/status", "telegram"])
         self.assertIn("chat_id=42", sent[1][1])
         self.assertNotIn("t0k", output)
         self.assertNotIn("bot", output.replace("alert sent", ""))
 
-    def test_old_gateway_without_counters_fails_loudly(self):
-        rc, _, output = self.run_activity({"configured": True})
+    def test_old_gateway_without_recent_fails_loudly(self):
+        rc, _, output = run(fw.activity, {"/api/ai/status": {"fallback_activity": {"last_1h": 0}}})
         self.assertEqual(rc, 1)
-        self.assertIn("no fallback_activity", output)
+        self.assertIn("no fallback_activity.recent", output)
 
     def test_missing_token_fails(self):
-        with mock.patch.dict(os.environ, {"GATEWAY_STATUS_TOKEN": ""}), redirect_stderr(io.StringIO()):
-            self.assertEqual(fw.activity(), 1)
+        with mock.patch.dict(os.environ, {"GATEWAY_STATUS_TOKEN": ""}):
+            with self.assertRaises(RuntimeError):
+                fw.activity()
+
+    def test_redirects_are_not_followed(self):
+        self.assertIsNone(fw._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+
+
+class Probe(unittest.TestCase):
+    def test_probe_ok_sends_nothing(self):
+        reply = {"ok": True, "provider": "groq", "model": "m", "fallback_used": True, "answered": True}
+        rc, sent, output = run(fw.probe, {"/api/ai/fallback-probe": reply})
+        self.assertEqual(rc, 0)
+        self.assertEqual([s[0] for s in sent], ["/api/ai/fallback-probe"])
+        self.assertEqual(sent[0][3], "POST")
+        self.assertIn("fallback probe ok", output)
+
+    def test_probe_http_error_alerts(self):
+        error = urllib.error.HTTPError("u", 502, "Bad", {}, io.BytesIO(b'{"code": "provider_auth"}'))  # type: ignore[arg-type]
+        rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": error})
+        self.assertEqual(rc, 1)
+        self.assertEqual(sent[-1][0], "telegram")
+        self.assertIn("provider_auth", sent[-1][1])
+
+    def test_probe_not_answered_alerts(self):
+        rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": {"ok": False, "provider": "groq", "answered": False}})
+        self.assertEqual(rc, 1)
+        self.assertEqual(sent[-1][0], "telegram")
 
 
 if __name__ == "__main__":

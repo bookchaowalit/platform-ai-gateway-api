@@ -19,6 +19,7 @@ const UPSTREAM_KEY = `test-upstream-${randomBytes(12).toString('hex')}`;
 const GENERATE_TOKEN = randomBytes(24).toString('base64url');
 const READ_TOKEN = randomBytes(24).toString('base64url');
 const BOTH_TOKEN = randomBytes(24).toString('base64url');
+const PROBE_TOKEN = randomBytes(24).toString('base64url');
 const PROMPT_MARKER = 'PRIVATE-PROMPT-MARKER-7731';
 const OUTPUT_MARKER = 'PRIVATE-OUTPUT-MARKER-4412';
 
@@ -29,6 +30,7 @@ const TOKENS_JSON = JSON.stringify([
   { subject: 'ev3-web', token_hash: sha256(GENERATE_TOKEN), scopes: ['ai:generate'] },
   { subject: 'ops-reader', token_hash: sha256(READ_TOKEN), scopes: ['api:read'] },
   { subject: 'ev3-full', token_hash: sha256(BOTH_TOKEN), scopes: ['ai:generate', 'api:read'] },
+  { subject: 'fallback-watch', token_hash: sha256(PROBE_TOKEN), scopes: ['api:read', 'ai:probe'] },
 ]);
 
 type UpstreamCall = { body: any; authorization: string | undefined };
@@ -212,7 +214,7 @@ test('status and generate enforce scoped tokens and never expose the provider ke
     assert.equal(body.rate_limit.max_requests_per_minute, 120);
     assert.equal(body.rate_limit.max_concurrent_requests, 8);
     assert.equal(body.budget.decision, 'allow');
-    assert.deepEqual(body.fallback_activity, { last_1h: 0, last_24h: 0, last_1h_failed: 0, last_at: null, last_primary_error_class: null });
+    assert.deepEqual(body.fallback_activity, { last_1h: 0, last_24h: 0, last_1h_failed: 0, last_at: null, last_primary_error_class: null, recent: [] });
     assert.equal(body.service.contract, 'solo-empire.ai-gateway-service.v1');
 
     const readOnlyGenerate = await post(gateway.url, READ_TOKEN, baseRequest);
@@ -772,4 +774,78 @@ test('SPEC-004 AC-06 a malformed subject model mapping is a startup problem', ()
   const env = gatewayEnv('http://127.0.0.1:9', { AI_GATEWAY_SUBJECT_MODELS_JSON: '{bad' });
   assert.ok(serviceConfigurationProblems(env).includes('AI_GATEWAY_SUBJECT_MODELS_JSON is invalid'));
   assert.deepEqual(serviceConfigurationProblems({ ...env, AI_GATEWAY_SUBJECT_MODELS_JSON: '' }), []);
+});
+
+test('fallback probe goes straight to the fallback model, is budgeted, and is not counted as a failover', async () => {
+  const upstream = await startUpstream((body, res) => json(res, 200, okCompletion(body.model, { choices: [{ message: { content: 'พร้อม' }, finish_reason: 'stop' }] })));
+  const gateway = await startGateway(gatewayEnv(upstream.url, { AI_GATEWAY_FALLBACK_MODEL: 'backup-model' }));
+  const probe = (token: string | null, method = 'POST') => fetch(`${gateway.url}/api/ai/fallback-probe`, {
+    method, headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  try {
+    assert.equal((await probe(null)).status, 401);
+    assert.equal((await probe(GENERATE_TOKEN)).status, 403);
+    assert.equal((await probe(PROBE_TOKEN, 'GET')).status, 405);
+
+    const response = await probe(PROBE_TOKEN);
+    assert.equal(response.status, 200);
+    const body = asAny(await response.json());
+    assert.equal(body.ok, true);
+    assert.equal(body.fallback_used, true);
+    assert.equal(body.model, 'backup-model');
+    assert.equal(body.content, undefined); // the summary never carries model output
+    // The primary model was never called; only the fallback was.
+    assert.deepEqual(upstream.calls.map((call) => call.body.model), ['backup-model']);
+
+    const rows = telemetryRows(gateway.store);
+    assert.equal(rows.length, 1);
+    assert.ok(rows[0].estimated_cost_usd > 0); // spend recorded against the monthly budget
+    assert.equal(JSON.parse(rows[0].metadata_json).primary_error_class, 'fallback_probe');
+
+    const status = asAny(await (await fetch(`${gateway.url}/api/ai/status`, { headers: { Authorization: `Bearer ${READ_TOKEN}` } })).json());
+    assert.equal(status.fallback_activity.last_24h, 0);
+    assert.deepEqual(status.fallback_activity.recent, []);
+  } finally {
+    await gateway.stop();
+    await close(upstream.server);
+  }
+});
+
+test('fallback probe refuses when no fallback model is configured', async () => {
+  const upstream = await startUpstream((body, res) => json(res, 200, okCompletion(body.model)));
+  const gateway = await startGateway(gatewayEnv(upstream.url));
+  try {
+    const response = await fetch(`${gateway.url}/api/ai/fallback-probe`, { method: 'POST', headers: { Authorization: `Bearer ${PROBE_TOKEN}` } });
+    assert.equal(response.status, 503);
+    assert.equal(upstream.calls.length, 0);
+  } finally {
+    await gateway.stop();
+    await close(upstream.server);
+  }
+});
+
+test('fallback probe reports a budget refusal as such, and ignores a subject model', async () => {
+  const upstream = await startUpstream((body, res) => json(res, 200, okCompletion(body.model)));
+  const call = (url: string) => fetch(`${url}/api/ai/fallback-probe`, { method: 'POST', headers: { Authorization: `Bearer ${PROBE_TOKEN}` } });
+  const subjectModels = JSON.stringify({ 'fallback-watch': { fast: { model: 'subject-model', input_usd_per_1k: 0.001, output_usd_per_1k: 0.004 } } });
+  try {
+    const gateway = await startGateway(gatewayEnv(upstream.url, { AI_GATEWAY_FALLBACK_MODEL: 'backup-model', AI_GATEWAY_SUBJECT_MODELS_JSON: subjectModels }));
+    try {
+      const ok = await call(gateway.url);
+      assert.equal(ok.status, 200);
+      assert.equal(asAny(await ok.json()).model, 'backup-model');
+    } finally {
+      await gateway.stop();
+    }
+    const broke = await startGateway(gatewayEnv(upstream.url, { AI_GATEWAY_FALLBACK_MODEL: 'backup-model', AI_GATEWAY_MONTHLY_BUDGET_USD: '0.0000001' }));
+    try {
+      const response = await call(broke.url);
+      assert.notEqual(response.status, 502);
+      assert.equal(asAny(await response.json()).code, 'monthly_budget_exceeded');
+    } finally {
+      await broke.stop();
+    }
+  } finally {
+    await close(upstream.server);
+  }
 });

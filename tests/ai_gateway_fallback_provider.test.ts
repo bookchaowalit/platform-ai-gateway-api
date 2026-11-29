@@ -285,7 +285,7 @@ test('AC-10 partial usage keeps the reported side and fills the other from total
   }
 });
 
-test('AC-10 shared admission settles derived usage and keeps the reservation for the worst case', async () => {
+test('AC-10 shared admission settles derived usage, and the billed worst case when a side is missing', async () => {
   const originalFetch = globalThis.fetch;
   let usage: Record<string, number> = {};
   const settled: Array<number | null> = [];
@@ -300,12 +300,13 @@ test('AC-10 shared admission settles derived usage and keeps the reservation for
     await generateAi(request, env(second), { attemptAdmission } as any);
     usage = { prompt_tokens: 1000 };
     await generateAi(request, env(second), { attemptAdmission } as any);
-    // primary attempt settles null each time; fallback: derived -> cost, worst case -> null
+    // primary attempt settles null each time; fallback: derived -> cost, missing side -> reported + worst case
     assert.equal(settled.length, 4);
     assert.equal(settled[0], null);
     assert.ok(Math.abs((settled[1] as number) - 0.0306) < 1e-12);
     assert.equal(settled[2], null);
-    assert.equal(settled[3], null);
+    // 1000 input tokens reported (0.03) + the 64-token output cap at 0.06/1K (0.00384): above a smaller reservation.
+    assert.ok(Math.abs((settled[3] as number) - 0.03384) < 1e-12);
   } finally {
     globalThis.fetch = originalFetch;
   }

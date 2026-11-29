@@ -156,7 +156,16 @@ export interface AiGenerateOptions {
   budgetGuard?: AiBudgetGuard;
   attemptAdmission?: AiAttemptAdmission;
   recordTelemetry?: (event: AiTelemetryEvent) => void;
+  /**
+   * Fallback probe: skip the primary provider and send the request straight to the configured
+   * fallback model, with the same budget, admission and telemetry as a real fallback. Set only by
+   * the service's authenticated probe route, never from the request body.
+   */
+  fallbackProbe?: boolean;
 }
+
+/** primary_error_class recorded on probe rows, so fallback counters can leave them out. */
+export const FALLBACK_PROBE_ERROR_CLASS = 'fallback_probe';
 
 export class AiGatewayError extends Error {
   readonly status: number;
@@ -1051,11 +1060,17 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     catch (error) { telemetryFailed = true; throw error; }
   };
 
-  let releaseBudget = await reserve(primaryModel, false);
+  if (options.fallbackProbe && !fallbackModel) {
+    throw new AiGatewayError(503, 'No fallback model is configured for this profile', telemetryForError(runId, request, null, null, roundedLatency(started), 'error', 'fallback_not_configured'));
+  }
+  let releaseBudget = options.fallbackProbe ? undefined : await reserve(primaryModel, false);
   let sharedReservation: AiAttemptReservation | undefined;
   try {
-    sharedReservation = await options.attemptAdmission?.reserve(sharedEstimateFor(false));
-    let outcome = await callProvider(config, primaryTarget, request, primaryModel);
+    sharedReservation = options.fallbackProbe ? undefined : await options.attemptAdmission?.reserve(sharedEstimateFor(false));
+    // A probe never calls the primary: it stands in a retryable failure that nothing was billed for.
+    let outcome: Awaited<ReturnType<typeof callProvider>> = options.fallbackProbe
+      ? { kind: 'failure', model: primaryModel, status: 502, message: 'AI provider fallback_probe', errorClass: FALLBACK_PROBE_ERROR_CLASS, httpRejected: true, retryable: true }
+      : await callProvider(config, primaryTarget, request, primaryModel);
     let primaryFailure: AttemptFailure | null = null;
     // SPEC-005 AC-03: a rejected primary key (401) may still work on a second provider with its own key.
     // A 403 can be a policy or access refusal of this prompt, so it is not re-sent elsewhere.
@@ -1065,7 +1080,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       primaryFailure = outcome;
       // The failed primary attempt is its own ledger row so its (possibly
       // billed) cost is persisted before the reservation is released.
-      record(failureTelemetry(randomUUID(), outcome, false, roundedLatency(started), { attempt: 'primary', parent_run_id: runId }));
+      if (!options.fallbackProbe) record(failureTelemetry(randomUUID(), outcome, false, roundedLatency(started), { attempt: 'primary', parent_run_id: runId }));
       await sharedReservation?.settle(null);
       sharedReservation = undefined;
       releaseBudget?.();
@@ -1073,6 +1088,8 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       try {
         releaseBudget = await reserve(fallbackModel, true);
       } catch (error) {
+        // A probe had no real primary failure to report: surface the budget refusal itself.
+        if (options.fallbackProbe) throw error;
         if (error instanceof AiGatewayError && error.telemetry) {
           throw new AiGatewayError(primaryFailure.status, primaryFailure.message, error.telemetry);
         }
@@ -1116,8 +1133,6 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     const outputFromTotal = outputTokens === null && totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens;
     const billedInput = inputTokens ?? (inputFromTotal ? totalTokens! - outputTokens! : estimatedInputTokens);
     const billedOutput = outputTokens ?? (outputFromTotal ? totalTokens! - inputTokens! : request.maxOutputTokens);
-    // Usage is fully known when the missing side came from a consistent total, not from the worst case.
-    const derivedKnown = usageEstimated && (inputFromTotal || outputFromTotal);
     const actualCost = inputTokens !== null && outputTokens !== null
       ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
       : usageEstimated
@@ -1156,10 +1171,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       },
     };
     record(telemetry);
-    // Shared admission settles known (or consistently derived) usage, and keeps its reservation (null) otherwise.
+    // Shared admission settles known usage. For an estimated second-provider row it settles the same
+    // billed amount the telemetry records (reported side + derived or worst-case missing side), which
+    // can exceed the reservation when the reported side alone is larger than the estimate.
     await sharedReservation?.settle(inputTokens !== null && outputTokens !== null
       ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
-      : derivedKnown ? sharedCostFor(billedInput, billedOutput, true) : null);
+      : usageEstimated ? sharedCostFor(billedInput, billedOutput, true) : null);
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,

@@ -12,7 +12,7 @@ function event(runId: string, metadata: AiTelemetryEvent['metadata'], status: Ai
 
 test('fallback_activity is zero on an empty store', () => {
   const store = openTelemetryStore(':memory:', loadTelemetryMigration({}));
-  assert.deepEqual(fallbackActivity(store.db), { last_1h: 0, last_24h: 0, last_1h_failed: 0, last_at: null, last_primary_error_class: null });
+  assert.deepEqual(fallbackActivity(store.db), { last_1h: 0, last_24h: 0, last_1h_failed: 0, last_at: null, last_primary_error_class: null, recent: [] });
   store.close();
 });
 
@@ -31,6 +31,8 @@ test('fallback_activity counts fallback runs by window and reports the newest er
   assert.equal(activity.last_1h_failed, 1);
   assert.equal(activity.last_primary_error_class, 'provider_auth');
   assert.match(activity.last_at!, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(activity.recent.length, 3);
+  assert.deepEqual(activity.recent.map((e) => e.failed), [false, false, true]); // oldest first
   store.close();
 });
 
@@ -39,5 +41,13 @@ test('fallback_activity drops an error class that is not a plain identifier', ()
   store.record(event('x', { fallback_used: true, primary_error_class: 'Bearer sk-secret leaked' } as AiTelemetryEvent['metadata']));
   assert.equal(fallbackActivity(store.db).last_primary_error_class, null);
   assert.equal(fallbackActivity(store.db).last_24h, 1);
+  store.close();
+});
+
+test('fallback_activity leaves out probe rows', () => {
+  const store = openTelemetryStore(':memory:', loadTelemetryMigration({}));
+  store.record(event('p', { fallback_used: true, primary_error_class: 'fallback_probe' }));
+  assert.equal(fallbackActivity(store.db).last_24h, 0);
+  assert.deepEqual(fallbackActivity(store.db).recent, []);
   store.close();
 });

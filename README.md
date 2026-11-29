@@ -94,20 +94,26 @@ and training settings). Provider calls never follow redirects. `GET /api/ai/stat
 
 ### Fallback watch
 
-`GET /api/ai/status` carries `fallback_activity` (`last_1h`, `last_1h_failed`, `last_24h`, `last_at`,
-`last_primary_error_class`): content-free counts of runs answered on the fallback model, read from
-telemetry. `.github/workflows/fallback-watch.yml` runs from the jobs queue in two modes:
+`GET /api/ai/status` carries `fallback_activity`: content-free counts of runs that went to the
+fallback model (`last_1h`, `last_1h_failed`, `last_24h`, `last_at`, `last_primary_error_class`) and
+`recent`, the newest 50 of the last 24 hours (`at`, `primary_error_class`, `failed`). Probe rows are
+left out.
 
-- `activity`, hourly (`ai-fallback-watch`): sends a Telegram alert when the last hour had any
-  fallback run, with the reason (`provider_auth` = the primary key was refused, `network_error`, …).
-- `probe`, weekly on Monday (`ai-fallback-probe`): runs this commit's gateway code against the
-  real Groq key with an unreachable primary (`ops/fallback_probe.mts`), and alerts when the
-  fallback no longer answers (the private-data gate stays covered by the unit tests).
+`POST /api/ai/fallback-probe` (scope `ai:probe`, scoped static token only) sends one fixed short
+request straight to the configured fallback, under the same budget, admission and telemetry as a
+real fallback, and answers a summary without model output. The fallback key never leaves Railway.
 
-Both post uptime heartbeats of the same names. Repository secrets: `GATEWAY_STATUS_TOKEN`
-(`api:read`, subject `fallback-watch`), `FALLBACK_PROBE_API_KEY` (the Railway
-`AI_GATEWAY_FALLBACK_API_KEY`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `HEARTBEAT_TOKEN`. Keep the
-probe's fallback settings in step with the Railway `AI_GATEWAY_FALLBACK_*` variables.
+Two workflows run from the jobs queue:
+
+- `fallback-watch.yml`, hourly at :12 (`ai-fallback-watch`): a Telegram alert for every fallback
+  run since the previous scheduled slot, so a late run leaves no gap. The reason comes from the
+  event (`provider_auth` = the primary key was refused, `network_error`, …).
+- `fallback-probe.yml`, Mondays 01:42 UTC (`ai-fallback-probe`): calls the probe route and alerts
+  when the fallback no longer answers.
+
+Both post uptime heartbeats of the same names. Repository secrets: `GATEWAY_STATUS_TOKEN` (subject
+`fallback-watch`, scopes `api:read` + `ai:probe`; value in Infisical `/fallback-watch`),
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `HEARTBEAT_TOKEN`.
 
 ## Tools, images and JSON schema (SPEC-002)
 
