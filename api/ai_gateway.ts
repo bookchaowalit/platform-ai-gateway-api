@@ -423,6 +423,8 @@ function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fal
   const local = isLoopbackHost(baseUrl.hostname);
   const apiKey = (env.AI_GATEWAY_FALLBACK_API_KEY || '').trim();
   if (!apiKey && (!local || env.NODE_ENV === 'production')) throw invalid();
+  // It goes into an Authorization header: refuse what fetch would reject only at the first outage.
+  if (apiKey && !/^[\x21-\x7e]+$/.test(apiKey)) throw invalid();
   // The same endpoint as the primary is not a second provider: it would fail together with it.
   const sameEndpoint = (a: URL, b: URL) => a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
   if (sameEndpoint(baseUrl, primary.baseUrl)) throw invalid();
@@ -1110,10 +1112,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       && fallbackUsed && config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded';
     // Keep whatever the provider did report; fill only the missing side, from total_tokens when it is
     // consistent, else with the reserved worst case for that side.
-    const billedInput = inputTokens ?? (totalTokens !== null && outputTokens !== null && totalTokens >= outputTokens
-      ? totalTokens - outputTokens : estimatedInputTokens);
-    const billedOutput = outputTokens ?? (totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens
-      ? totalTokens - inputTokens : request.maxOutputTokens);
+    const inputFromTotal = inputTokens === null && totalTokens !== null && outputTokens !== null && totalTokens >= outputTokens;
+    const outputFromTotal = outputTokens === null && totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens;
+    const billedInput = inputTokens ?? (inputFromTotal ? totalTokens! - outputTokens! : estimatedInputTokens);
+    const billedOutput = outputTokens ?? (outputFromTotal ? totalTokens! - inputTokens! : request.maxOutputTokens);
+    // Usage is fully known when the missing side came from a consistent total, not from the worst case.
+    const derivedKnown = usageEstimated && (inputFromTotal || outputFromTotal);
     const actualCost = inputTokens !== null && outputTokens !== null
       ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
       : usageEstimated
@@ -1152,8 +1156,10 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       },
     };
     record(telemetry);
-    // Shared admission keeps its reservation when usage is not known (null), as for any unmetered call.
-    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null ? sharedCostFor(inputTokens, outputTokens, fallbackUsed) : null);
+    // Shared admission settles known (or consistently derived) usage, and keeps its reservation (null) otherwise.
+    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null
+      ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
+      : derivedKnown ? sharedCostFor(billedInput, billedOutput, true) : null);
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,

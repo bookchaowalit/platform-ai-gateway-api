@@ -170,6 +170,8 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
     { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'http://127.0.0.1:12345/v1/' },
     // The primary key must never go to another vendor.
     { ...second, AI_GATEWAY_FALLBACK_API_KEY: 'primary-key' },
+    // Not usable as an HTTP header value.
+    { ...second, AI_GATEWAY_FALLBACK_API_KEY: 'bad key\nX-Evil: 1' },
   ];
   for (const overrides of bad) {
     const e = env(overrides);
@@ -278,6 +280,32 @@ test('AC-10 partial usage keeps the reported side and fills the other from total
     result = await generateAi(request, env(second));
     // only a total: every token at the higher rate, 1010 * 0.06 / 1000
     assert.equal(result.response.estimated_cost_usd, 0.0606);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('AC-10 shared admission settles derived usage and keeps the reservation for the worst case', async () => {
+  const originalFetch = globalThis.fetch;
+  let usage: Record<string, number> = {};
+  const settled: Array<number | null> = [];
+  const attemptAdmission = { reserve: async () => ({ settle: async (cost: number | null) => { settled.push(cost); } }) };
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.model === 'test-model') return new Response('busy', { status: 503 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage }), { status: 200 });
+  };
+  try {
+    usage = { prompt_tokens: 1000, total_tokens: 1010 };
+    await generateAi(request, env(second), { attemptAdmission } as any);
+    usage = { prompt_tokens: 1000 };
+    await generateAi(request, env(second), { attemptAdmission } as any);
+    // primary attempt settles null each time; fallback: derived -> cost, worst case -> null
+    assert.equal(settled.length, 4);
+    assert.equal(settled[0], null);
+    assert.ok(Math.abs((settled[1] as number) - 0.0306) < 1e-12);
+    assert.equal(settled[2], null);
+    assert.equal(settled[3], null);
   } finally {
     globalThis.fetch = originalFetch;
   }
