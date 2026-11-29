@@ -95,6 +95,10 @@ class AlertText(unittest.TestCase):
         self.assertIn("🚨", text)
         self.assertIn("ไม่ได้คำตอบ", text)
 
+    def test_a_full_recent_list_is_reported_as_a_lower_bound(self):
+        events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
+        self.assertIn("50+ ครั้ง", fw.alert_text(status_with(*events), NOW) or "")
+
     def test_unknown_reason_is_shown_raw(self):
         self.assertIn("weird_class", fw.alert_text(status_with(("2026-11-29 14:00:00", "weird_class", False)), NOW) or "")
 

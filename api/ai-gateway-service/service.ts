@@ -380,7 +380,8 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
       try {
         const generated = await generateAi(body, env, {
           privateRouteSubject: privateRouteSubject(result),
-          modelSubject: privateRouteSubject(result),
+          // A probe tests the gateway's own fallback, never a subject's dedicated model (SPEC-004 has no fallback).
+          modelSubject: probe ? undefined : privateRouteSubject(result),
           budgetGuard,
           attemptAdmission: shared?.forCaller(result.authorization!),
           recordTelemetry: (event) => store.record(withSubject(event, subject, result.workspace)),

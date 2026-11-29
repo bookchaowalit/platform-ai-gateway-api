@@ -101,13 +101,16 @@ def alert_text(status: dict, now: dt.datetime, slot_minute: int = 12) -> str | N
     if not events:
         return None
     failed = sum(1 for e in events if e.get("failed"))
+    # status lists at most 50 recent runs: a full list that starts inside the window may hold more.
+    recent = activity.get("recent") or []
+    count = f"{len(events)}+" if len(recent) >= 50 and len(events) == len(recent) else str(len(events))
     reason = events[-1].get("primary_error_class") or "unknown"
     fallback = status.get("fallback_provider") or {}
     target = f"ตัวสำรอง ({fallback.get('name')})" if fallback.get("configured") and fallback.get("name") else "โมเดลสำรอง"
     head = f"🚨 AI gateway: ผู้ให้บริการหลักล้ม และ{target}ก็ตอบไม่ได้บางครั้ง" if failed else f"⚠️ AI gateway ใช้{target}"
     lines = [
         head,
-        f"ตั้งแต่ {start:%H:%M} UTC: {len(events)} ครั้ง (ตัวสำรองล้ม {failed}) · 24 ชม.: {int(activity.get('last_24h') or 0)} ครั้ง",
+        f"ตั้งแต่ {start:%H:%M} UTC: {count} ครั้ง (ตัวสำรองล้ม {failed}) · 24 ชม.: {int(activity.get('last_24h') or 0)} ครั้ง",
         f"สาเหตุล่าสุด: {REASONS.get(reason, reason)}",
         f"ล่าสุด (UTC): {events[-1].get('at')}",
         ("คำขอที่ตัวสำรองล้มไม่ได้คำตอบ" if failed else "คำขอที่ fallback ได้ยังได้คำตอบ")

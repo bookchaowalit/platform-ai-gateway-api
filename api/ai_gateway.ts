@@ -1088,6 +1088,8 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       try {
         releaseBudget = await reserve(fallbackModel, true);
       } catch (error) {
+        // A probe had no real primary failure to report: surface the budget refusal itself.
+        if (options.fallbackProbe) throw error;
         if (error instanceof AiGatewayError && error.telemetry) {
           throw new AiGatewayError(primaryFailure.status, primaryFailure.message, error.telemetry);
         }

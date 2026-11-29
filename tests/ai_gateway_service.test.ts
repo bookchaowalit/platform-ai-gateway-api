@@ -823,3 +823,29 @@ test('fallback probe refuses when no fallback model is configured', async () => 
     await close(upstream.server);
   }
 });
+
+test('fallback probe reports a budget refusal as such, and ignores a subject model', async () => {
+  const upstream = await startUpstream((body, res) => json(res, 200, okCompletion(body.model)));
+  const call = (url: string) => fetch(`${url}/api/ai/fallback-probe`, { method: 'POST', headers: { Authorization: `Bearer ${PROBE_TOKEN}` } });
+  const subjectModels = JSON.stringify({ 'fallback-watch': { fast: { model: 'subject-model', input_usd_per_1k: 0.001, output_usd_per_1k: 0.004 } } });
+  try {
+    const gateway = await startGateway(gatewayEnv(upstream.url, { AI_GATEWAY_FALLBACK_MODEL: 'backup-model', AI_GATEWAY_SUBJECT_MODELS_JSON: subjectModels }));
+    try {
+      const ok = await call(gateway.url);
+      assert.equal(ok.status, 200);
+      assert.equal(asAny(await ok.json()).model, 'backup-model');
+    } finally {
+      await gateway.stop();
+    }
+    const broke = await startGateway(gatewayEnv(upstream.url, { AI_GATEWAY_FALLBACK_MODEL: 'backup-model', AI_GATEWAY_MONTHLY_BUDGET_USD: '0.0000001' }));
+    try {
+      const response = await call(broke.url);
+      assert.notEqual(response.status, 502);
+      assert.equal(asAny(await response.json()).code, 'monthly_budget_exceeded');
+    } finally {
+      await broke.stop();
+    }
+  } finally {
+    await close(upstream.server);
+  }
+});
