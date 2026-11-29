@@ -423,6 +423,8 @@ function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fal
   const local = isLoopbackHost(baseUrl.hostname);
   const apiKey = (env.AI_GATEWAY_FALLBACK_API_KEY || '').trim();
   if (!apiKey && (!local || env.NODE_ENV === 'production')) throw invalid();
+  // The primary key must never be sent to another vendor (a copy-paste slip).
+  if (apiKey && apiKey === (env.AI_GATEWAY_API_KEY || '').trim()) throw invalid();
   // A second provider with no fallback model would never be used: refuse it rather than look protected.
   if (!fallbacks.fast && !fallbacks.balanced && !fallbacks.quality) throw invalid();
   // Another vendor has other prices: never price its calls with the primary rate card.
@@ -1097,9 +1099,13 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     const outputTokens = integerOrNull(payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens);
     const totalTokens = integerOrNull(payload?.usage?.total_tokens) ?? (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null);
     const usage: AiUsage = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens, source: totalTokens === null ? 'unavailable' : 'provider' };
+    // SPEC-005 AC-10: a second provider that omits usage is charged the reserved worst case under
+    // "bounded", so one unmetered row cannot make the budget guard refuse every later call.
+    const usageEstimated = (inputTokens === null || outputTokens === null)
+      && fallbackUsed && config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded';
     const actualCost = inputTokens !== null && outputTokens !== null
       ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
-      : null;
+      : usageEstimated ? estimateFor(true) : null;
     const status = totalTokens !== null && totalTokens > request.tokenBudget ? 'budget_exceeded' : 'success';
     const telemetry: AiTelemetryEvent = {
       run_id: runId,
@@ -1126,10 +1132,13 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         ...shapeMetadata,
         ...fallbackMetadata,
         ...subjectModelMetadata,
+        ...(usageEstimated ? { cost_source: 'reserved_estimate' } : {}),
       },
     };
     record(telemetry);
-    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null ? sharedCostFor(inputTokens, outputTokens, fallbackUsed) : null);
+    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null
+      ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
+      : usageEstimated ? sharedEstimateFor(true) : null);
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,

@@ -58,6 +58,10 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
 - **AC-07** Private data: with a second provider set, a `private` request falls back only when both
   `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and the new `AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` are on
   (the old flag was given for the primary provider and does not cover a new vendor).
+- **AC-10** When the second provider answers without usage counts and the cost policy is `bounded`, the call is
+  charged the reserved worst-case estimate (`metadata.cost_source: reserved_estimate`), never NULL, so one
+  unmetered row cannot make the budget guard refuse every later call. `AI_GATEWAY_FALLBACK_API_KEY` equal to the
+  primary key is refused at startup (AC-06).
 - **AC-09** Provider calls never follow redirects (`redirect: 'error'`): a redirect would re-send the prompt to a host
   that was never checked. A redirect counts as a network error (retryable).
 - **AC-08** `GET /api/ai/status` adds `fallback_provider: {configured, name, base_url_configured, api_key_configured}`

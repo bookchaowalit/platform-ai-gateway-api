@@ -166,6 +166,8 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
     // "unknown" would make the budget guard refuse every fallback reservation after a primary error.
     { ...second, AI_GATEWAY_ERROR_COST_POLICY: 'unknown' },
     { ...second, AI_GATEWAY_ERROR_COST_POLICY: undefined },
+    // The primary key must never go to another vendor.
+    { ...second, AI_GATEWAY_FALLBACK_API_KEY: 'primary-key' },
   ];
   for (const overrides of bad) {
     const e = env(overrides);
@@ -232,4 +234,23 @@ test('AC-08 status reports the second provider without its URL or key', () => {
   const text = JSON.stringify(status);
   assert.equal(text.includes('23456'), false);
   assert.equal(text.includes('backup-key'), false);
+});
+
+test('AC-10 a second provider that omits usage is charged the reserved estimate, not NULL', async () => {
+  const originalFetch = globalThis.fetch;
+  const telemetry: any[] = [];
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.model === 'test-model') return new Response('busy', { status: 503 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+  };
+  try {
+    const result = await generateAi(request, env(second), { recordTelemetry: (event) => telemetry.push(event) });
+    assert.equal(result.response.usage.source, 'unavailable');
+    assert.equal(typeof result.response.estimated_cost_usd, 'number');
+    assert.ok((result.response.estimated_cost_usd as number) > 0);
+    assert.equal(telemetry[1].metadata.cost_source, 'reserved_estimate');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
