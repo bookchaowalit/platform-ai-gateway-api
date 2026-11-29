@@ -1049,7 +1049,9 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
 
   const failureTelemetry = (id: string, failure: AttemptFailure, fallback: boolean, latencyMs: number, extra: AiTelemetryEvent['metadata'] = {}): AiTelemetryEvent => {
     const event = telemetryForError(id, request, providerFor(fallback), failure.model, latencyMs, 'error', failure.errorClass);
-    if (config.errorCostPolicy === 'bounded') event.estimated_cost_usd = failure.httpRejected ? 0 : estimateFor(fallback);
+    // A probe is always priced (0 when refused before generating, else the reserved estimate), so a
+    // failed probe never leaves an unmetered row that could lock a budget refusing unknown costs.
+    if (config.errorCostPolicy === 'bounded' || options.fallbackProbe) event.estimated_cost_usd = failure.httpRejected ? 0 : estimateFor(fallback);
     event.metadata = { ...event.metadata, profile: request.profile, error_cost_policy: config.errorCostPolicy, ...subjectModelMetadata, ...extra };
     return event;
   };
@@ -1081,7 +1083,10 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       // The failed primary attempt is its own ledger row so its (possibly
       // billed) cost is persisted before the reservation is released.
       if (!options.fallbackProbe) record(failureTelemetry(randomUUID(), outcome, false, roundedLatency(started), { attempt: 'primary', parent_run_id: runId }));
-      await sharedReservation?.settle(null);
+      // A 4xx refusal (a revoked key's 401, a 429) generated nothing: free the shared reservation so the
+      // fallback can reserve its own. A 5xx or network failure is ambiguous and keeps it (shared-admission.md).
+      const refused = outcome.httpStatus !== undefined && outcome.httpStatus >= 400 && outcome.httpStatus < 500;
+      await sharedReservation?.settle(refused ? 0 : null);
       sharedReservation = undefined;
       releaseBudget?.();
       releaseBudget = undefined;

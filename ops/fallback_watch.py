@@ -101,11 +101,12 @@ def alert_text(status: dict, now: dt.datetime, slot_minute: int = 12) -> str | N
     if not events:
         return None
     failed = sum(1 for e in events if e.get("failed"))
-    # status lists the newest 50 runs (plus up to 50 failed ones): when all 50 answered runs fall inside
-    # the window, there may be more than it shows.
-    answered = [e for e in activity.get("recent") or [] if not e.get("failed")]
-    oldest = _parse(answered[0].get("at")) if answered else None
-    count = f"{len(events)}+" if len(answered) >= 50 and oldest is not None and oldest >= start else str(len(events))
+    # status lists the newest 50 runs plus up to 50 older failed ones. When the 24 h total is larger than
+    # the list and the newest-50 cut falls inside this window, the count is only a lower bound.
+    recent = activity.get("recent") or []
+    newest = sorted((t for e in recent if (t := _parse(e.get("at"))) is not None), reverse=True)[:50]
+    truncated = int(activity.get("last_24h") or 0) > len(recent)
+    count = f"{len(events)}+" if truncated and len(newest) == 50 and newest[-1] >= start else str(len(events))
     reason = events[-1].get("primary_error_class") or "unknown"
     fallback = status.get("fallback_provider") or {}
     target = f"ตัวสำรอง ({fallback.get('name')})" if fallback.get("configured") and fallback.get("name") else "โมเดลสำรอง"
