@@ -19,7 +19,7 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, subjectModelsConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
+import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, subjectModelsConfigError, fallbackProviderConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
 import { AiBudgetError, createAiBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import { createScopedTokenAuthenticator, type AuthResult } from '../auth.js';
@@ -114,6 +114,8 @@ export function serviceConfigurationProblems(env: NodeJS.ProcessEnv): string[] {
   }
   const subjectModelsError = subjectModelsConfigError(env);
   if (subjectModelsError) problems.push(subjectModelsError);
+  const fallbackProviderError = fallbackProviderConfigError(env);
+  if (fallbackProviderError) problems.push(fallbackProviderError);
   if ((env.API_TOKEN || '').trim()) {
     problems.push('API_TOKEN (legacy full-access token) must not be set for the hosted AI gateway');
   }

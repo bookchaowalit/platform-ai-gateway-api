@@ -69,6 +69,29 @@ unknown arguments are rejected before any HTTP call. Errors are a fixed message 
   `tsx`; the hosted service build and Dockerfile do not use it.
 - Tests: `npm test` (`tests/ai_gateway_mcp.test.ts`; fake `fetch`, in-memory MCP client, no network).
 
+## Fallback on a second provider (SPEC-005)
+
+By default the fallback model (`AI_GATEWAY_FALLBACK_MODEL[_FAST|_BALANCED|_QUALITY]`) is called on the primary
+provider with the primary key, so a provider outage or a revoked key stops every caller. Set a second
+OpenAI-compatible provider (OpenRouter, Groq, or another vendor's OpenAI-compatible endpoint) to survive that:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AI_GATEWAY_FALLBACK_BASE_URL` | unset | Second provider base URL (`.../v1`); same rules as the primary (HTTPS, no credentials or query). Unset = old behaviour |
+| `AI_GATEWAY_FALLBACK_API_KEY` | unset | Key for that provider (Infisical first). Required unless the URL is local in a non-production test |
+| `AI_GATEWAY_FALLBACK_PROVIDER_NAME` | `fallback-provider` | Name in responses and telemetry when the fallback answered |
+| `AI_GATEWAY_FALLBACK_TOKEN_PARAM` / `_SEND_TEMPERATURE` | primary's values | Request options for the second provider |
+| `AI_GATEWAY_FALLBACK_REASONING_EFFORT` | primary's default | `omit` never sends `reasoning_effort` there (not even the caller's); another value replaces the default |
+
+With a second provider set, a primary 401 (rejected key) is also retried there (a 429, 5xx, timeout or network error
+always was); a 403 is not, since it can be a refusal of the prompt itself. A second provider requires
+`AI_GATEWAY_ERROR_COST_POLICY=bounded`. The fallback model names must be that provider's model ids, and `AI_GATEWAY_FALLBACK_INPUT/OUTPUT_USD_PER_1K`
+are required (its own prices). An incomplete setup (bad URL, missing key or prices, no fallback model, bad option)
+makes the service refuse to start. Subject-model calls (SPEC-004) still never fall back. Private requests reach the
+second provider only with both `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and
+`AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` (set the second one only after checking that provider's retention
+and training settings). Provider calls never follow redirects. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
+
 ## Tools, images and JSON schema (SPEC-002)
 
 `POST /api/ai/generate` also accepts, all optional and additive (text-only callers are unchanged):
