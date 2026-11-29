@@ -58,7 +58,11 @@ export function createOpenAiImagesAdapter(options: { apiKey: string; fetchImpl?:
         // work was done) is an unknown outcome, so the reservation stays settled conservatively.
         if (response.status === 400 && /moderation|content_policy|safety/.test(code)) throw new AdapterError('content_policy', false);
         if (response.status === 400) throw new AdapterError('invalid_input', false);
-        throw new AdapterError('provider_error', response.status < 500 ? false : undefined);
+        // 429 (rate limit) and 408 are transient: retryable, may fall back. Other 4xx (401/403 key or
+        // permission, 404 model, 409/422) are final refusals: another model would not fix our setup.
+        if (response.status === 429 || response.status === 408) throw new AdapterError('provider_error', false);
+        if (response.status < 500) throw new AdapterError('provider_rejected', false);
+        throw new AdapterError('provider_error');
       }
       const data = (parsed as { data?: unknown } | undefined)?.data;
       if (!Array.isArray(data) || data.length === 0) throw new AdapterError('invalid_response');

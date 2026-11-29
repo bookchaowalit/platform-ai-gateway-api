@@ -261,9 +261,12 @@ test('SPEC-003 OpenAI images adapter maps errors to fixed codes and never echoes
     [400, { error: { code: 'moderation_blocked', message: 'blocked MARKER_provider_text' } }, 'content_policy'],
     [400, { error: { code: 'content_policy_violation', message: 'x' } }, 'content_policy'],
     [400, { error: { code: 'invalid_value', message: 'size' } }, 'invalid_input'],
-    [401, { error: { message: 'bad key MARKER_openai_key' } }, 'provider_error'],
+    [401, { error: { message: 'bad key MARKER_openai_key' } }, 'provider_rejected'],
+    [403, { error: { message: 'no access MARKER_provider_text' } }, 'provider_rejected'],
+    [404, { error: { message: 'no such model' } }, 'provider_rejected'],
     [429, { error: { message: 'slow down' } }, 'provider_error'],
     [500, 'oops', 'provider_error'],
+    [503, 'busy', 'provider_error'],
     [200, { data: [] }, 'invalid_response'],
     [200, { data: [{ url: 'https://elsewhere' }] }, 'invalid_response'],
   ];
@@ -369,7 +372,7 @@ test('DoD B2 an R2 put failure reports failed instead of retrying the paid call'
   const b = batch([await signedMessage()]);
   await handleQueue(b.value, e, { fetch: gw.fetchImpl, adapters: { fake: fakeAdapter(async () => [PNG]) } });
   const reports = gw.calls.filter((c) => c.path.endsWith('/report')).map((c) => c.body);
-  assert.deepEqual(reports.map((r) => [r.state, r.error_code]), [['submit_started', undefined], ['failed', 'provider_error']]);
+  assert.deepEqual(reports.map((r) => [r.state, r.error_code]), [['submit_started', undefined], ['failed', 'storage_error']]);
   assert.deepEqual(b.retried, []);
 });
 
@@ -527,6 +530,8 @@ test('SPEC-003 Workers AI adapter maps refusals, unknown failures and bad output
     [async () => { throw thrown('rejected MARKER', 429); }, 'provider_error', false],
     [async () => { throw thrown('InferenceUpstreamError: internal MARKER_provider_text'); }, 'provider_error', undefined],
     [async () => { throw thrown('gateway error MARKER', 502); }, 'provider_error', undefined],
+    [async () => { throw thrown('10000: Authentication error MARKER', 401); }, 'provider_rejected', false],
+    [async () => { throw thrown('Forbidden MARKER'); }, 'provider_rejected', false],
     [async () => ({}), 'invalid_response', undefined],
     [async () => ({ image: '' }), 'invalid_response', undefined],
     [async () => ({ image: '%%%not-base64%%%' }), 'invalid_response', undefined],
@@ -554,6 +559,7 @@ test('SPEC-003 worker registers workers-ai-images from the AI binding and stores
   const runs: string[] = [];
   const { env: e, objects } = env({ OPENAI_API_KEY: undefined, AI: { run: async (model) => { runs.push(model); return { image: Buffer.from(JPEG).toString('base64') }; } } });
   const lease = leaseBody();
+  lease.payload.format = 'jpeg';
   lease.attempt.adapter = 'workers-ai-images';
   lease.attempt.provider_model = '@cf/black-forest-labs/flux-1-schnell';
   lease.attempt.mapped_params = { steps: 4 } as never;
@@ -568,4 +574,15 @@ test('SPEC-003 worker registers workers-ai-images from the AI binding and stores
   const completed = gw.calls.filter((c) => c.path.endsWith('/report')).at(-1)?.body;
   assert.equal(completed.state, 'completed');
   assert.equal(completed.assets[0].media_type, 'image/jpeg');
+});
+
+test('SPEC-003 §4.5 the worker never swaps formats: a JPEG for a png request is invalid_response, nothing stored', async () => {
+  const { env: e, objects } = env({ AI: { run: async () => ({ image: Buffer.from(JPEG).toString('base64') }) } });
+  const lease = leaseBody(); // payload.format png
+  lease.attempt.adapter = 'workers-ai-images';
+  const gw = gateway((path) => (path.endsWith('/lease') ? { status: 200, body: lease } : { status: 200, body: { ok: true } }));
+  await handleQueue(batch([await signedMessage()]).value, e, { fetch: gw.fetchImpl });
+  const reports = gw.calls.filter((c) => c.path.endsWith('/report')).map((c) => [c.body.state, c.body.error_code]);
+  assert.deepEqual(reports, [['submit_started', undefined], ['failed', 'invalid_response']]);
+  assert.equal(objects.size, 0);
 });

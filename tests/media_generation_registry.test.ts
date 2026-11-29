@@ -277,7 +277,7 @@ test('policy.max_prompt_chars, when present, must be a positive integer', () => 
   assert.deepEqual(validateMediaGenerationRegistry(ok).problems.filter((p) => /max_prompt_chars/.test(p)), []);
 });
 
-test('SPEC-003 shipped registry: valid, OpenAI primary, Workers AI flux second with sourced prices and fallback_depth 1', async () => {
+test('SPEC-003 shipped registry: valid, OpenAI primary; Workers AI flux shipped disabled and unpriced; fallback_depth 1', async () => {
   const { readFileSync } = await import('node:fs');
   const shipped = JSON.parse(readFileSync(new URL('../platform/media-generation-routing.json', import.meta.url), 'utf8')) as MediaGenerationRegistry;
   assert.deepEqual(validateMediaGenerationRegistry(shipped).problems, []);
@@ -286,25 +286,47 @@ test('SPEC-003 shipped registry: valid, OpenAI primary, Workers AI flux second w
     assert.deepEqual(profile.models.slice(0, 2), ['openai-image', 'cloudflare-flux-schnell']);
   }
   const flux = shipped.models['cloudflare-flux-schnell'];
+  assert.equal(flux.enabled, false, 'REVIEW.md: not approved yet, so disabled');
+  assert.deepEqual(flux.pricing.usd, {}, 'and unpriced');
   assert.equal(shipped.providers[flux.provider].adapter, 'workers-ai-images');
   assert.equal(flux.provider_model, '@cf/black-forest-labs/flux-1-schnell');
-  assert.deepEqual(flux.capabilities.aspects, ['1:1'], 'the model only renders a fixed square size');
-  assert.equal(flux.capabilities.max_n, 1);
-  assert.match(flux.pricing.source, /^https:\/\/developers\.cloudflare\.com\/workers-ai\/platform\/pricing\/$/);
-  // 4 tiles x 0.0000528 + steps x 0.0001056, rounded up.
+  assert.deepEqual([flux.capabilities.aspects, flux.capabilities.max_n, flux.capabilities.formats], [['1:1'], 1, ['jpeg']]);
+  assert.deepEqual(shipped.models['openai-image'].capabilities.formats, ['png', 'jpeg', 'webp']);
+
+  // The researched prices sit in the description, so enabling is a one-line change; they cover the cost rounded up.
+  const researched = { '1:1|draft': 0.0007, '1:1|standard': 0.0007, '1:1|high': 0.0011 };
+  for (const [key, usd] of Object.entries(researched)) assert.ok((shipped as unknown as { description: string }).description.includes(`"${key}": ${usd}`), key);
+  assert.ok((shipped as unknown as { description: string }).description.includes('https://developers.cloudflare.com/workers-ai/platform/pricing/, checked_at 2026-11-30'));
   const cost = (steps: number) => 4 * 0.0000528 + steps * 0.0001056;
   for (const [resolution, steps] of Object.entries({ draft: 4, standard: 4, high: 8 })) {
     assert.equal(flux.param_map.resolution[resolution].steps, steps);
-    assert.ok(flux.pricing.usd[`1:1|${resolution}`] >= cost(steps), resolution);
+    assert.ok(researched[`1:1|${resolution}` as keyof typeof researched] >= cost(steps), resolution);
   }
-  const route = (providers: string[]) => routeMediaGeneration(shipped, { kind: 'image', mode: 'single', profile: 'social-square-photo', aspect: '1:1', n: 1, privacy_class: 'internal' }, {
+
+  const route = (registry: MediaGenerationRegistry, format: 'png' | 'jpeg') => routeMediaGeneration(registry, { kind: 'image', mode: 'single', profile: 'social-square-photo', aspect: '1:1', n: 1, format, privacy_class: 'internal' }, {
     now: new Date('2026-11-30T00:00:00Z'),
-    hasCredential: (name) => providers.some((p) => shipped.providers[p].credential_env === name),
+    hasCredential: () => true,
     subjectAllowsModel: () => true,
     budgetAllows: () => true,
   });
-  const both = route(['openai', 'cloudflare']);
-  assert.deepEqual([both.selected.map((p) => p.model_id), both.fallbacks.map((p) => p.model_id)], [['openai-image'], ['cloudflare-flux-schnell']]);
-  const openaiOnly = route(['openai']);
-  assert.deepEqual(openaiOnly.fallbacks, [], 'until cloudflare is listed in AI_GATEWAY_MEDIA_PROVIDERS nothing changes');
+  const asShipped = route(shipped, 'jpeg');
+  assert.deepEqual([asShipped.selected.map((p) => p.model_id), asShipped.fallbacks], [['openai-image'], []], 'disabled: never a fallback');
+  assert.ok(asShipped.skipped.some((s) => s.model_id === 'cloudflare-flux-schnell' && s.reason === 'disabled'));
+  // Once the owner enables it with the researched prices: a fallback for jpeg requests, never for png.
+  const enabled = JSON.parse(JSON.stringify(shipped)) as MediaGenerationRegistry;
+  Object.assign(enabled.models['cloudflare-flux-schnell'], { enabled: true });
+  enabled.models['cloudflare-flux-schnell'].pricing.usd = researched;
+  assert.deepEqual(validateMediaGenerationRegistry(enabled).problems, []);
+  assert.deepEqual(route(enabled, 'jpeg').fallbacks.map((p) => p.model_id), ['cloudflare-flux-schnell']);
+  const png = route(enabled, 'png');
+  assert.deepEqual(png.fallbacks, []);
+  assert.ok(png.skipped.some((s) => s.model_id === 'cloudflare-flux-schnell' && s.reason === 'capability'));
+});
+
+test('SPEC-003 capabilities.formats: an unknown or empty format list is a problem; absent means png, jpeg and webp', () => {
+  for (const formats of [[], ['gif'], 'png']) {
+    const r = JSON.parse(JSON.stringify(fixture())) as MediaGenerationRegistry;
+    (Object.values(r.models)[0].capabilities as Record<string, unknown>).formats = formats;
+    assert.ok(validateMediaGenerationRegistry(r).problems.some((p) => p.includes('capabilities is malformed')), JSON.stringify(formats));
+  }
 });

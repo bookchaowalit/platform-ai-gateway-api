@@ -5,12 +5,14 @@
  * the binding bills the Cloudflare account the worker is deployed to. Sends only `prompt` and an allow-listed
  * integer `steps` from the registry's param map; negative_prompt, seed and every other field are dropped
  * (the model's input schema rejects unknown fields). The model returns one base64 image per call (JPEG in
- * Cloudflare's examples); the adapter reports the format it actually finds by magic bytes.
+ * Cloudflare's examples); the adapter reports the format it finds by magic bytes and the worker refuses
+ * it unless it is the requested one (the registry lists only jpeg for flux, so routing never asks png).
  *
  * Errors become fixed AdapterError codes; provider text never leaves this function. The binding throws
- * plain errors with no documented class, so: a recognised refusal (bad input, safety filter, rate or
- * daily-allocation limit, 4xx status) means nothing ran or was billed (`charged: false`); anything else
- * is an unknown outcome and the reservation stays settled conservatively, as openai.ts does for a 5xx.
+ * plain errors with no documented class, so: a recognised refusal means nothing ran or was billed
+ * (`charged: false`): bad input, safety filter and auth/permission/4xx are final; rate or
+ * daily-allocation limits (and 429) stay `provider_error`, retryable. Anything else is an unknown
+ * outcome (`provider_error`, reservation settled), as openai.ts does for a 5xx.
  * There is no idempotency key, so supportsIdempotency is false (§4.7 rule 4).
  */
 
@@ -49,7 +51,10 @@ function classify(error: unknown): AdapterError {
   // Rate and daily-allocation limits refuse the call before it runs: nothing billed, and retryable,
   // so a `single` request may fall back to the next model.
   if (/rate limit|too many requests|capacity|daily free allocation|neurons|3036|3040/i.test(text)) return new AdapterError('provider_error', false);
-  if (Number.isInteger(status) && status >= 400 && status < 500) return new AdapterError('provider_error', false);
+  if (status === 429 || status === 408) return new AdapterError('provider_error', false);
+  // Auth, permission, unknown model and other 4xx: a final refusal, not retried on another model.
+  if (/unauthori[sz]ed|forbidden|not authorized|no such model|model not found|10000|7003/i.test(text)
+    || (Number.isInteger(status) && status >= 400 && status < 500)) return new AdapterError('provider_rejected', false);
   return new AdapterError('provider_error');
 }
 

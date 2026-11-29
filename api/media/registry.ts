@@ -14,6 +14,8 @@ export const MEDIA_GENERATION_REGISTRY_SCHEMA = 'solo-empire.media-generation-ro
 
 export type MediaKind = 'image' | 'video';
 export type MediaMode = 'single' | 'compare';
+export type MediaOutputFormat = 'png' | 'jpeg' | 'webp';
+export const MEDIA_OUTPUT_FORMATS: ReadonlyArray<MediaOutputFormat> = ['png', 'jpeg', 'webp'];
 export type MediaPrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
 export type SkipReason =
   | 'capability'
@@ -76,6 +78,8 @@ export interface MediaModelEntry {
     references: number;
     text_in_image?: 'good' | 'fair' | 'poor';
     max_n?: number;
+    /** Output formats the provider can return for this model; absent = png, jpeg and webp. The worker never converts. */
+    formats?: MediaOutputFormat[];
   };
   param_map: {
     aspect: Record<string, Record<string, unknown>>;
@@ -129,6 +133,8 @@ export interface MediaRouteRequest {
   resolution?: string;
   n?: number;
   seconds?: number;
+  /** Requested output format (default png); a model that cannot return it is skipped as `capability`. */
+  format?: MediaOutputFormat;
   privacy_class: MediaPrivacyClass;
 }
 
@@ -226,7 +232,9 @@ function checkModel(id: string, model: unknown, providers: Record<string, unknow
     || (caps.seconds !== undefined && !isNumberArray(caps.seconds)) || typeof caps.references !== 'number'
     || (caps.max_n !== undefined && !Number.isInteger(caps.max_n))
     || (caps.audio !== undefined && typeof caps.audio !== 'boolean')
-    || (caps.text_in_image !== undefined && !TEXT_RANKS.has(caps.text_in_image as string))) {
+    || (caps.text_in_image !== undefined && !TEXT_RANKS.has(caps.text_in_image as string))
+    || (caps.formats !== undefined && (!isStringArray(caps.formats) || caps.formats.length === 0
+      || !caps.formats.every((f) => (MEDIA_OUTPUT_FORMATS as readonly string[]).includes(f))))) {
     problems.push(`model ${id}: capabilities is malformed`);
     return;
   }
@@ -351,6 +359,7 @@ function capabilityFits(model: MediaModelEntry, request: MediaRouteRequest, reso
   if (model.kind !== request.kind) return false;
   if (!caps.aspects.includes(request.aspect) || !caps.resolutions.includes(resolution)) return false;
   if (request.kind === 'image' && (request.n ?? 1) > (caps.max_n ?? 1)) return false;
+  if (request.kind === 'image' && !(caps.formats ?? MEDIA_OUTPUT_FORMATS).includes(request.format ?? 'png')) return false;
   if (request.kind === 'video' && !(caps.seconds ?? []).includes(request.seconds ?? -1)) return false;
   const needText = profile?.requires?.text_in_image;
   if (needText && RANK[caps.text_in_image ?? 'poor'] < RANK[needText]) return false;

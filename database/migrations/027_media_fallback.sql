@@ -21,3 +21,10 @@ CREATE TABLE IF NOT EXISTS media_attempt_fallbacks (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS idx_media_attempt_fallbacks_request ON media_attempt_fallbacks(request_id);
+
+-- The provider params each attempt was priced with (registry param_map at admission or fallback time),
+-- frozen with its reservation so a registry deploy between create and fallback cannot change the run.
+CREATE TABLE IF NOT EXISTS media_attempt_params (
+    attempt_id TEXT PRIMARY KEY,
+    mapped_params_json TEXT NOT NULL
+);

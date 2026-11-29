@@ -852,8 +852,8 @@ function fallbackRegistry(depth = 1): MediaGenerationRegistry {
   r.providers['vendor-b'] = { ...r.providers['vendor-a'], credential_env: 'VENDOR_B_KEY' };
   r.providers['vendor-c'] = { ...r.providers['vendor-a'], credential_env: 'VENDOR_C_KEY' };
   const a = r.models['a-photo'];
-  r.models['b-photo'] = { ...a, provider: 'vendor-b', provider_model: 'photo-b', extra_params: {}, pricing: { ...a.pricing, usd: { '1:1|standard': 0.02 } } };
-  r.models['c-photo'] = { ...a, provider: 'vendor-c', provider_model: 'photo-c', pricing: { ...a.pricing, usd: { '1:1|standard': 0.01 } } };
+  r.models['b-photo'] = { ...structuredClone(a), provider: 'vendor-b', provider_model: 'photo-b', extra_params: {}, pricing: { ...a.pricing, usd: { '1:1|standard': 0.02 } } };
+  r.models['c-photo'] = { ...structuredClone(a), provider: 'vendor-c', provider_model: 'photo-c', pricing: { ...a.pricing, usd: { '1:1|standard': 0.01 } } };
   r.profiles['social-photo'].models = ['a-photo', 'b-photo', 'c-photo'];
   return r;
 }
@@ -1014,4 +1014,85 @@ test('SPEC-003 AC-11 a failed enqueue of a fallback is re-sent by housekeeping (
   h.clock.now += 20_000;
   await h.jobs.housekeeping();
   assert.equal(h.sent.at(-1)?.attempt_id, pending.id);
+});
+
+// ---------------------------------------------------------------- Codex review of feat/media-fallback
+
+function reopen(h: Harness, reg: MediaGenerationRegistry): MediaJobs {
+  h.jobs = createMediaJobs({
+    db: h.store.db, record: (e) => h.store.record(e), registry: reg, env: h.env, payloadKeys: PAYLOAD_KEYS.ok ? PAYLOAD_KEYS.keys : undefined as never,
+    queueKey: QUEUE_KEY, now: () => new Date(h.clock.now), enqueue: async (m) => { h.sent.push(m); },
+  });
+  return h.jobs;
+}
+
+test('Codex: routing (first pick and fallback) only picks models that can return the requested format', async () => {
+  const reg = fallbackRegistry();
+  reg.models['a-photo'].capabilities.formats = ['png'];
+  reg.models['b-photo'].capabilities.formats = ['png', 'jpeg'];
+  reg.models['c-photo'].capabilities.formats = ['webp'];
+  const h = harness({ AI_GATEWAY_MEDIA_PROVIDERS: 'vendor-a,vendor-b,vendor-c' }, { registry: reg });
+  const jpeg = await h.jobs.create(caller, body({ format: 'jpeg' }), {});
+  assert.deepEqual((jpeg.body as { routing: { selected: string[]; skipped: unknown[] } }).routing.selected, ['b-photo']);
+  assert.ok((jpeg.body as { routing: { skipped: Array<{ model_id: string; reason: string }> } }).routing.skipped.some((s) => s.model_id === 'a-photo' && s.reason === 'capability'));
+  // png: a-photo first; its fallback must skip c-photo (webp only) and take b-photo.
+  await h.jobs.create({ subject: 'client-b' }, body(), {});
+  await failFirst(h, 'provider_error', 1);
+  assert.equal(attemptRow(h, h.sent[2].attempt_id).model_id, 'b-photo');
+  // A format no candidate can return is a 400 before anything is written.
+  const webpOnlyMissing = harness({ AI_GATEWAY_MEDIA_PROVIDERS: 'vendor-a' }, { registry: (() => { const r = registry(); r.models['a-photo'].capabilities.formats = ['png']; return r; })() });
+  assert.equal((await webpOnlyMissing.jobs.create(caller, body({ format: 'webp' }), {})).status, 400);
+});
+
+test('Codex: a fallback freezes its own params with its price; lease sends those even after another registry change', async () => {
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body(), {});
+  // A registry deploy between create and the failure: b-photo now maps to another size at another price.
+  const second = fallbackRegistry();
+  second.models['b-photo'].param_map.aspect['1:1'] = { size: '2048x2048' };
+  second.models['b-photo'].pricing.usd['1:1|standard'] = 0.03;
+  reopen(h, second);
+  await failFirst(h, 'provider_error');
+  const fallback = attemptRow(h, h.sent[1].attempt_id);
+  assert.equal(fallback.reserved_usd, 0.03);
+  // And another deploy before the worker leases it.
+  const third = fallbackRegistry();
+  third.models['b-photo'].param_map.aspect['1:1'] = { size: '512x512' };
+  reopen(h, third);
+  const lease = (await startLease(h, 1)).body as { attempt: { mapped_params: Record<string, unknown> } };
+  assert.deepEqual(lease.attempt.mapped_params, { size: '2048x2048', quality: 'medium' }, 'the params the reservation was priced with');
+  // The first attempt also leases its own frozen params, not a later registry's.
+  const h2 = fallbackHarness();
+  await h2.jobs.create(caller, body(), {});
+  reopen(h2, third);
+  const first = (await startLease(h2)).body as { attempt: { mapped_params: Record<string, unknown> } };
+  assert.deepEqual(first.attempt.mapped_params, { size: '1024x1024', quality: 'medium' });
+});
+
+test('Codex: storage_error and provider_rejected are final (no fallback); storage_error after submit settles the reservation', async () => {
+  for (const code of ['storage_error', 'provider_rejected']) {
+    const h = fallbackHarness();
+    const created = await h.jobs.create(caller, body(), {});
+    const { id } = await failFirst(h, code);
+    assert.equal(h.sent.length, 1, code);
+    assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempts'), 1, code);
+    assert.equal(attemptRow(h, id).cost_usd, 0.04, `${code}: reported without provider_charged=false, so charged`);
+    const view = (await h.jobs.read(caller, (created.body as { id: string }).id, signer)).body as { status: string; error: { code: string } };
+    assert.deepEqual([view.status, view.error.code], ['failed', code]);
+  }
+});
+
+test('Codex: a registry whose root is JSON null keeps media off with a reported problem, without throwing', async () => {
+  const h = harness({}, { registry: null as unknown as MediaGenerationRegistry });
+  assert.ok(h.jobs.problems().some((p) => p.startsWith('registry: ')));
+  assert.equal((await h.jobs.create(caller, body(), {})).status, 503);
+  assert.equal((await h.jobs.lease('att_x', { reason: 'poll', dispatch_no: 'd', sig: 'x' })).status, 403);
+  await h.jobs.housekeeping();
+  // An attempt admitted under a good registry cannot be leased (any reason) while the registry is unusable.
+  const ok = harness();
+  await ok.jobs.create(caller, body(), {});
+  reopen(ok, null as unknown as MediaGenerationRegistry);
+  const refused = await startLease(ok);
+  assert.equal(refused.status, 503);
+  await ok.jobs.housekeeping();
 });

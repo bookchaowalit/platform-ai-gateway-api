@@ -54,7 +54,12 @@ export interface MessageBatchLike<T> {
   messages: Array<MessageLike<T>>;
 }
 
-export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'invalid_input' | 'invalid_response';
+/**
+ * provider_error is the only retryable code (429, 5xx, network, timeout): the gateway may move a
+ * `single` request to the next model. provider_rejected (auth, permission, not found and other final
+ * 4xx) and the rest are final.
+ */
+export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response';
 
 export class AdapterError extends Error {
   /** false when the provider refused the job (nothing generated or billed); undefined when unknown. */
@@ -76,7 +81,7 @@ export interface AdapterJob {
 
 export interface AdapterOutput {
   bytes: Uint8Array;
-  /** Set by adapters whose provider picks the format (e.g. Workers AI returns JPEG); else the requested format. */
+  /** The format the adapter found; it must equal the requested one (routing only picks models that can return it). */
   format?: 'png' | 'jpeg' | 'webp';
 }
 
@@ -307,11 +312,13 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
       return 'ack';
     }
 
-    const requested = String(granted.payload.format ?? 'png');
-    const formatOf = (o: AdapterOutput) => String(o.format ?? requested);
+    // The original bytes are stored as returned, never converted: an output in another format than the
+    // one requested is a bad response, not a silent swap (§4.5).
+    const format = String(granted.payload.format ?? 'png');
     const expected = attempt.kind === 'image' ? Number(granted.payload.n ?? 1) : 1;
-    if (attempt.kind !== 'image' || outputs.length !== expected
-      || outputs.some((o) => !(o.bytes instanceof Uint8Array) || o.bytes.length > MAX_IMAGE_BYTES || !Object.hasOwn(MAGIC, formatOf(o)) || !MAGIC[formatOf(o)](o.bytes))) {
+    const check = Object.hasOwn(MAGIC, format) ? MAGIC[format] : undefined;
+    if (attempt.kind !== 'image' || !check || outputs.length !== expected
+      || outputs.some((o) => !(o.bytes instanceof Uint8Array) || o.bytes.length > MAX_IMAGE_BYTES || (o.format !== undefined && o.format !== format) || !check(o.bytes))) {
       await report({ state: 'failed', error_code: 'invalid_response' });
       return 'ack';
     }
@@ -320,7 +327,6 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     try {
       for (let i = 0; i < outputs.length; i += 1) {
         const bytes = outputs[i].bytes;
-        const format = formatOf(outputs[i]);
         const key = `${attempt.object_key_prefix}${message.attempt_id}-${i}.${format === 'jpeg' ? 'jpg' : format}`;
         await env.MEDIA_BUCKET.put(key, bytes, {
           httpMetadata: { contentType: CONTENT_TYPE[format] },
@@ -329,8 +335,9 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
         assets.push({ object_key: key, media_type: CONTENT_TYPE[format], bytes: bytes.length, sha256: await sha256(bytes) });
       }
     } catch {
-      // Storage failed after a paid generation: report it (the reservation settles), never re-run the call.
-      await report({ state: 'failed', error_code: 'provider_error' });
+      // Storage failed after a paid generation: report it (the reservation settles), never re-run the call,
+      // and never on another model either: storage_error is final.
+      await report({ state: 'failed', error_code: 'storage_error' });
       return 'ack';
     }
     // Keep the result durable whenever the gateway did not take it (outage, or a lease that expired while
