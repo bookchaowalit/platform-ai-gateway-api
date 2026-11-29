@@ -139,7 +139,7 @@ export function openTelemetryStore(path: string, migrationSql: string): Telemetr
 }
 
 export interface FallbackActivity {
-  /** Runs answered (or attempted) on the fallback model in the last hour / 24 hours. */
+  /** Runs that went to the fallback model (answered or failed) in the last hour / 24 hours. */
   last_1h: number;
   last_24h: number;
   /** Of last_1h, the runs where the fallback failed too (no answer reached the caller). */
