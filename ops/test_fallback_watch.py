@@ -98,13 +98,22 @@ class AlertText(unittest.TestCase):
 
     def test_a_full_recent_list_is_reported_as_a_lower_bound(self):
         events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
-        self.assertIn("50+ ครั้ง", fw.alert_text(status_with(*events), NOW) or "")
+        self.assertIn("50+ ครั้ง", fw.alert_text(status_with(*events, last_24h=60), NOW) or "")
 
     def test_a_failed_run_behind_a_burst_still_escalates(self):
         events = [("2026-11-29 13:20:00", "network_error", True)] + [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
-        text = fw.alert_text(status_with(*events), NOW) or ""
+        text = fw.alert_text(status_with(*events, last_24h=80), NOW) or ""
         self.assertIn("🚨", text)
         self.assertIn("51+ ครั้ง", text)
+
+    def test_a_cut_list_with_a_failed_run_inside_the_newest_50_is_a_lower_bound(self):
+        events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(49)]
+        events.append(("2026-11-29 14:11:30", "network_error", True))
+        self.assertIn("50+ ครั้ง", fw.alert_text(status_with(*events, last_24h=51), NOW) or "")
+
+    def test_an_exact_list_is_not_marked(self):
+        events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(50)]
+        self.assertIn("50 ครั้ง", fw.alert_text(status_with(*events, last_24h=50), NOW) or "")
 
     def test_unknown_reason_is_shown_raw(self):
         self.assertIn("weird_class", fw.alert_text(status_with(("2026-11-29 14:00:00", "weird_class", False)), NOW) or "")

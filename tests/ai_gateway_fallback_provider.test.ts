@@ -302,11 +302,11 @@ test('AC-10 shared admission settles derived usage, and the billed worst case wh
     await generateAi(request, env(second), { attemptAdmission } as any);
     usage = { total_tokens: 1010 };
     await generateAi(request, env(second), { attemptAdmission } as any);
-    // primary attempt settles null each time; fallback: derived -> cost, missing side -> reported + worst case
+    // a 503 primary settles null each time; fallback: derived -> cost, missing side -> reported + worst case
     assert.equal(settled.length, 6);
     // total only: every token at the higher rate (0.06/1K), the same as the telemetry row.
     assert.ok(Math.abs((settled[5] as number) - 0.0606) < 1e-12);
-    assert.equal(settled[0], null);
+    assert.equal(settled[0], null); // a 503 primary is ambiguous: its reservation is kept
     assert.ok(Math.abs((settled[1] as number) - 0.0306) < 1e-12);
     assert.equal(settled[2], null);
     // 1000 input tokens reported (0.03) + the 64-token output cap at 0.06/1K (0.00384): above a smaller reservation.
@@ -328,4 +328,27 @@ test('a fallback probe without usage is billed its reserved estimate on any prov
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('a refused fallback probe records zero cost, never an unmetered row', async () => {
+  const originalFetch = globalThis.fetch;
+  const rows: any[] = [];
+  globalThis.fetch = async () => new Response('missing', { status: 404 });
+  try {
+    await assert.rejects(() => generateAi(request, env({ AI_GATEWAY_ERROR_COST_POLICY: 'unknown' }), { fallbackProbe: true, recordTelemetry: (e) => rows.push(e) }));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].estimated_cost_usd, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a primary 401 frees its shared reservation before the second provider reserves', async () => {
+  const settled: Array<number | null> = [];
+  const attemptAdmission = { reserve: async () => ({ settle: async (cost: number | null) => { settled.push(cost); } }) };
+  await withFetch(401, async () => {
+    await generateAi(request, env(second), { attemptAdmission } as any);
+  });
+  assert.equal(settled[0], 0); // the refused primary released its reservation
+  assert.equal(settled.length, 2);
 });
