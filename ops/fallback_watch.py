@@ -43,14 +43,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _request(url: str, *, token: str | None = None, data: bytes | None = None, form: bool = True) -> dict:
+def _request(url: str, *, token: str | None = None, data: bytes | None = None, form: bool = True, timeout: int = 60) -> dict:
     headers = {"User-Agent": UA, "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if data is not None and form:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-    with _OPENER.open(request, timeout=60) as resp:
+    with _OPENER.open(request, timeout=timeout) as resp:
         return json.load(resp)
 
 
@@ -101,9 +101,11 @@ def alert_text(status: dict, now: dt.datetime, slot_minute: int = 12) -> str | N
     if not events:
         return None
     failed = sum(1 for e in events if e.get("failed"))
-    # status lists at most 50 recent runs: a full list that starts inside the window may hold more.
-    recent = activity.get("recent") or []
-    count = f"{len(events)}+" if len(recent) >= 50 and len(events) == len(recent) else str(len(events))
+    # status lists the newest 50 runs (plus up to 50 failed ones): when all 50 answered runs fall inside
+    # the window, there may be more than it shows.
+    answered = [e for e in activity.get("recent") or [] if not e.get("failed")]
+    oldest = _parse(answered[0].get("at")) if answered else None
+    count = f"{len(events)}+" if len(answered) >= 50 and oldest is not None and oldest >= start else str(len(events))
     reason = events[-1].get("primary_error_class") or "unknown"
     fallback = status.get("fallback_provider") or {}
     target = f"ตัวสำรอง ({fallback.get('name')})" if fallback.get("configured") and fallback.get("name") else "โมเดลสำรอง"
@@ -155,7 +157,8 @@ def activity(now: dt.datetime | None = None) -> int:
 def probe() -> int:
     url, token = _base()
     try:
-        result = _request(url + "/api/ai/fallback-probe", token=token, data=b"", form=False)
+        # Longer than the gateway's own provider deadline (at most 120 s) plus the response.
+        result = _request(url + "/api/ai/fallback-probe", token=token, data=b"", form=False, timeout=150)
     except urllib.error.HTTPError as error:
         try:
             code = json.load(error).get("code")

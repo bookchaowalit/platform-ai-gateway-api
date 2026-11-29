@@ -300,13 +300,31 @@ test('AC-10 shared admission settles derived usage, and the billed worst case wh
     await generateAi(request, env(second), { attemptAdmission } as any);
     usage = { prompt_tokens: 1000 };
     await generateAi(request, env(second), { attemptAdmission } as any);
+    usage = { total_tokens: 1010 };
+    await generateAi(request, env(second), { attemptAdmission } as any);
     // primary attempt settles null each time; fallback: derived -> cost, missing side -> reported + worst case
-    assert.equal(settled.length, 4);
+    assert.equal(settled.length, 6);
+    // total only: every token at the higher rate (0.06/1K), the same as the telemetry row.
+    assert.ok(Math.abs((settled[5] as number) - 0.0606) < 1e-12);
     assert.equal(settled[0], null);
     assert.ok(Math.abs((settled[1] as number) - 0.0306) < 1e-12);
     assert.equal(settled[2], null);
     // 1000 input tokens reported (0.03) + the 64-token output cap at 0.06/1K (0.00384): above a smaller reservation.
     assert.ok(Math.abs((settled[3] as number) - 0.03384) < 1e-12);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a fallback probe without usage is billed its reserved estimate on any provider', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }), { status: 200 });
+  try {
+    // Same-provider fallback (no second provider) and the default cost policy.
+    const { response, telemetry } = await generateAi(request, env({ AI_GATEWAY_ERROR_COST_POLICY: 'unknown' }), { fallbackProbe: true });
+    assert.equal(response.fallback_used, true);
+    assert.ok((telemetry.estimated_cost_usd ?? 0) > 0);
+    assert.equal(telemetry.metadata.cost_source, 'reserved_estimate');
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -99,14 +99,18 @@ fallback model (`last_1h`, `last_1h_failed`, `last_24h`, `last_at`, `last_primar
 `recent`, the newest 50 of the last 24 hours (`at`, `primary_error_class`, `failed`). Probe rows are
 left out.
 
-`POST /api/ai/fallback-probe` (scope `ai:probe`, scoped static token only) sends one fixed short
-request straight to the configured fallback, under the same budget, admission and telemetry as a
-real fallback, and answers a summary without model output. The fallback key never leaves Railway.
+`POST /api/ai/fallback-probe` (scope `ai:probe`, scoped static token only, so not available under
+`AI_GATEWAY_AUTH_PROFILE=workspace-jwt`) sends one fixed short request straight to the configured
+fallback, under the same budget, admission and telemetry as a real fallback (an unmetered answer is
+billed its reserved estimate), and answers a summary without model output. It uses the first profile
+that has a fallback model and stays inside the token limits. The fallback key never leaves Railway.
 
 Two workflows run from the jobs queue:
 
 - `fallback-watch.yml`, hourly at :12 (`ai-fallback-watch`): a Telegram alert for every fallback
-  run since the previous scheduled slot, so a late run leaves no gap. The reason comes from the
+  run since the previous scheduled slot, so a late run leaves no gap. A run that is skipped entirely
+  (or starts more than an hour late) does not report the hour it missed; the `ai-fallback-watch`
+  heartbeat (3 h) reports the skip, and `last_24h` / `recent` still show what happened. The reason comes from the
   event (`provider_auth` = the primary key was refused, `network_error`, …).
 - `fallback-probe.yml`, Mondays 01:42 UTC (`ai-fallback-probe`): calls the probe route and alerts
   when the fallback no longer answers.
