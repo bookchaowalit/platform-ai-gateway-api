@@ -39,8 +39,8 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
   and a 401/403 is still not retried).
 - **AC-02** With it set, the fallback attempt is sent to that URL's `chat/completions` with
   `Authorization: Bearer <AI_GATEWAY_FALLBACK_API_KEY>`; the primary key is never sent there.
-- **AC-03** A retryable primary failure (429, 5xx, timeout, network) and also a primary 401/403 (`provider_auth`) move to
-  the second provider. Other failures (400, invalid response) do not.
+- **AC-03** A retryable primary failure (429, 5xx, timeout, network) and also a primary 401 (rejected key) move to the
+  second provider. A 403 (can be a policy or access refusal of this prompt), 400 or invalid response does not.
 - **AC-04** The response `provider` and the success telemetry `provider` are `AI_GATEWAY_FALLBACK_PROVIDER_NAME`
   (default `fallback-provider`) when the fallback answered; the failed primary row keeps the primary provider name.
   A failed fallback attempt is reported under the fallback provider name.
@@ -50,7 +50,9 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
   another valid value replaces the default effort; unset inherits.
 - **AC-06** The second provider URL follows the primary URL rules (HTTPS outside local test, no credentials or query).
   An invalid URL, a missing non-local key, a set URL with no fallback model for any profile, missing
-  `AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K` / `_OUTPUT_USD_PER_1K` (another vendor's prices), or an invalid option makes
+  `AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K` / `_OUTPUT_USD_PER_1K` (another vendor's prices), a URL with an empty `?` or
+  `#`, `AI_GATEWAY_ERROR_COST_POLICY` other than `bounded` (with `unknown` the budget guard refuses the fallback
+  reservation after any primary error), or an invalid option makes
   `serviceConfigurationProblems` report `AI fallback provider configuration is invalid` (service refuses to start), and
   generate answers 503 if it is ever read while invalid.
 - **AC-07** Private data: with a second provider set, a `private` request falls back only when both

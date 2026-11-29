@@ -385,6 +385,11 @@ function readRequestOptions(env: NodeJS.ProcessEnv): RequestOptions {
   return { tokenParam, sendTemperature, reasoningEffort: rawEffort || null, errorCostPolicy };
 }
 
+// Node keeps the brackets on an IPv6 hostname: new URL('http://[::1]/').hostname === '[::1]'.
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
+}
+
 function validateBaseUrl(raw: string, env: NodeJS.ProcessEnv): URL {
   let parsed: URL;
   try {
@@ -392,7 +397,7 @@ function validateBaseUrl(raw: string, env: NodeJS.ProcessEnv): URL {
   } catch {
     throw new AiGatewayError(503, 'AI gateway provider URL is invalid');
   }
-  const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+  const local = isLoopbackHost(parsed.hostname);
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new AiGatewayError(503, 'AI gateway provider URL contains forbidden credentials or query data');
   }
@@ -408,9 +413,14 @@ function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fal
   const rawBaseUrl = (env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim();
   if (!rawBaseUrl) return primary;
   const invalid = () => new AiGatewayError(503, FALLBACK_PROVIDER_INVALID);
+  // An empty "?" or "#" parses to an empty search/hash but still changes how chat/completions resolves.
+  if (/[?#]/.test(rawBaseUrl)) throw invalid();
+  // With the "unknown" cost policy a primary error row has a NULL cost and the budget guard then
+  // refuses the fallback reservation, so the second provider would never be reached.
+  if ((env.AI_GATEWAY_ERROR_COST_POLICY || 'unknown').trim() !== 'bounded') throw invalid();
   let baseUrl: URL;
   try { baseUrl = validateBaseUrl(rawBaseUrl, env); } catch { throw invalid(); }
-  const local = baseUrl.hostname === 'localhost' || baseUrl.hostname === '127.0.0.1' || baseUrl.hostname === '::1';
+  const local = isLoopbackHost(baseUrl.hostname);
   const apiKey = (env.AI_GATEWAY_FALLBACK_API_KEY || '').trim();
   if (!apiKey && (!local || env.NODE_ENV === 'production')) throw invalid();
   // A second provider with no fallback model would never be used: refuse it rather than look protected.
@@ -461,7 +471,7 @@ function readConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const apiKey = (env.AI_GATEWAY_API_KEY || '').trim();
   if (!rawBaseUrl) throw new AiGatewayError(503, 'AI gateway provider URL is not configured');
   const baseUrl = validateBaseUrl(rawBaseUrl, env);
-  const local = baseUrl.hostname === 'localhost' || baseUrl.hostname === '127.0.0.1' || baseUrl.hostname === '::1';
+  const local = isLoopbackHost(baseUrl.hostname);
   if (!apiKey && (!local || env.NODE_ENV === 'production')) {
     throw new AiGatewayError(503, 'AI gateway provider credential is not configured');
   }
@@ -836,6 +846,8 @@ type AttemptFailure = {
   // True when the provider answered with an HTTP error status: nothing was
   // generated, so a bounded cost policy can record zero spend.
   httpRejected: boolean;
+  /** The provider's HTTP status when it answered with one. */
+  httpStatus?: number;
   // 429, 5xx, timeout and network failures may succeed on a fallback model.
   retryable: boolean;
 };
@@ -897,6 +909,7 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
         message: `AI provider ${errorClass}`,
         errorClass,
         httpRejected: true,
+        httpStatus: providerResponse.status,
         retryable: providerResponse.status === 429 || providerResponse.status >= 500,
       };
     }
@@ -1035,9 +1048,10 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     sharedReservation = await options.attemptAdmission?.reserve(sharedEstimateFor(false));
     let outcome = await callProvider(config, primaryTarget, request, primaryModel);
     let primaryFailure: AttemptFailure | null = null;
-    // SPEC-005 AC-03: a rejected primary key may still work on a second provider with its own key.
+    // SPEC-005 AC-03: a rejected primary key (401) may still work on a second provider with its own key.
+    // A 403 can be a policy or access refusal of this prompt, so it is not re-sent elsewhere.
     const fallbackWorthTrying = outcome.kind === 'failure'
-      && (outcome.retryable || (outcome.errorClass === 'provider_auth' && config.fallbackTarget.secondProvider));
+      && (outcome.retryable || (outcome.httpStatus === 401 && config.fallbackTarget.secondProvider));
     if (outcome.kind === 'failure' && fallbackWorthTrying && fallbackModel) {
       primaryFailure = outcome;
       // The failed primary attempt is its own ledger row so its (possibly

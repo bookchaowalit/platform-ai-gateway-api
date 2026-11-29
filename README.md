@@ -83,8 +83,9 @@ OpenAI-compatible provider (OpenRouter, Groq, or another vendor's OpenAI-compati
 | `AI_GATEWAY_FALLBACK_TOKEN_PARAM` / `_SEND_TEMPERATURE` | primary's values | Request options for the second provider |
 | `AI_GATEWAY_FALLBACK_REASONING_EFFORT` | primary's default | `omit` never sends `reasoning_effort` there (not even the caller's); another value replaces the default |
 
-With a second provider set, a primary 401/403 is also retried there (a 429, 5xx, timeout or network error always
-was). The fallback model names must be that provider's model ids, and `AI_GATEWAY_FALLBACK_INPUT/OUTPUT_USD_PER_1K`
+With a second provider set, a primary 401 (rejected key) is also retried there (a 429, 5xx, timeout or network error
+always was); a 403 is not, since it can be a refusal of the prompt itself. A second provider requires
+`AI_GATEWAY_ERROR_COST_POLICY=bounded`. The fallback model names must be that provider's model ids, and `AI_GATEWAY_FALLBACK_INPUT/OUTPUT_USD_PER_1K`
 are required (its own prices). An incomplete setup (bad URL, missing key or prices, no fallback model, bad option)
 makes the service refuse to start. Subject-model calls (SPEC-004) still never fall back. Private requests reach the
 second provider only with both `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and

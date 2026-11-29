@@ -93,18 +93,19 @@ test('AC-02 AC-04 a primary 5xx goes to the second provider with its own key and
   assert.equal(telemetry[1].provider, 'backup-provider');
 });
 
-test('AC-03 a primary 401/403 is retried on the second provider; a 400 is not', async () => {
-  for (const status of [401, 403]) {
+test('AC-03 a primary 401 is retried on the second provider; a 403 or 400 is not', async () => {
+  await withFetch(401, async (calls) => {
+    const result = await generateAi(request, env(second));
+    assert.equal(calls.length, 2);
+    assert.equal(result.response.provider, 'backup-provider');
+  });
+  // A 403 can be a policy refusal of this prompt: never re-send it to another vendor.
+  for (const status of [403, 400]) {
     await withFetch(status, async (calls) => {
-      const result = await generateAi(request, env(second));
-      assert.equal(calls.length, 2, String(status));
-      assert.equal(result.response.provider, 'backup-provider');
+      await assert.rejects(() => generateAi(request, env(second)));
+      assert.equal(calls.length, 1, String(status));
     });
   }
-  await withFetch(400, async (calls) => {
-    await assert.rejects(() => generateAi(request, env(second)));
-    assert.equal(calls.length, 1);
-  });
 });
 
 test('AC-04 a failed fallback attempt is reported under the fallback provider name', async () => {
@@ -160,6 +161,11 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
     { ...second, AI_GATEWAY_FALLBACK_REASONING_EFFORT: 'HIGH!' },
     { ...second, AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K: '' },
     { ...second, AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: undefined },
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'https://backup.example/v1?' },
+    { ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'https://backup.example/v1#' },
+    // "unknown" would make the budget guard refuse every fallback reservation after a primary error.
+    { ...second, AI_GATEWAY_ERROR_COST_POLICY: 'unknown' },
+    { ...second, AI_GATEWAY_ERROR_COST_POLICY: undefined },
   ];
   for (const overrides of bad) {
     const e = env(overrides);
@@ -173,6 +179,10 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
   const insecure = env({ ...second, NODE_ENV: 'production', AI_GATEWAY_BASE_URL: 'https://primary.example/v1', AI_GATEWAY_FALLBACK_BASE_URL: 'http://backup.example/v1' });
   assert.ok(serviceConfigurationProblems(insecure).includes('AI fallback provider configuration is invalid'));
   assert.equal(serviceConfigurationProblems(env(second)).includes('AI fallback provider configuration is invalid'), false);
+  // IPv6 loopback counts as local (Node keeps the brackets in URL.hostname).
+  const v6 = env({ ...second, AI_GATEWAY_FALLBACK_BASE_URL: 'http://[::1]:23456/v1', AI_GATEWAY_FALLBACK_API_KEY: '' });
+  assert.equal(serviceConfigurationProblems(v6).includes('AI fallback provider configuration is invalid'), false);
+  assert.equal(getAiGatewayStatus(v6).configured, true);
   assert.equal(serviceConfigurationProblems(env()).includes('AI fallback provider configuration is invalid'), false);
 });
 
