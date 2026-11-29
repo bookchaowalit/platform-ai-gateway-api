@@ -94,7 +94,7 @@ and training settings). Provider calls never follow redirects. `GET /api/ai/stat
 
 ### Fallback watch
 
-`GET /api/ai/status` carries `fallback_activity` (`last_1h`, `last_24h`, `last_at`,
+`GET /api/ai/status` carries `fallback_activity` (`last_1h`, `last_1h_failed`, `last_24h`, `last_at`,
 `last_primary_error_class`): content-free counts of runs answered on the fallback model, read from
 telemetry. `.github/workflows/fallback-watch.yml` runs from the jobs queue in two modes:
 
@@ -102,7 +102,7 @@ telemetry. `.github/workflows/fallback-watch.yml` runs from the jobs queue in tw
   fallback run, with the reason (`provider_auth` = the primary key was refused, `network_error`, …).
 - `probe`, weekly on Monday (`ai-fallback-probe`): runs this commit's gateway code against the
   real Groq key with an unreachable primary (`ops/fallback_probe.mts`), and alerts when the
-  fallback no longer answers or a private request is not refused.
+  fallback no longer answers (the private-data gate stays covered by the unit tests).
 
 Both post uptime heartbeats of the same names. Repository secrets: `GATEWAY_STATUS_TOKEN`
 (`api:read`, subject `fallback-watch`), `FALLBACK_PROBE_API_KEY` (the Railway

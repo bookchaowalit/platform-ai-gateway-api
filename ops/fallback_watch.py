@@ -30,13 +30,23 @@ REASONS = {
 }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would carry the bearer token to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _request(url: str, *, token: str | None = None, data: bytes | None = None) -> dict:
     headers = {"User-Agent": UA, "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if data is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=30) as resp:
+    with _OPENER.open(urllib.request.Request(url, data=data, headers=headers), timeout=30) as resp:
         return json.load(resp)
 
 
@@ -59,12 +69,14 @@ def alert_text(activity: dict) -> str | None:
     if count <= 0:
         return None
     reason = activity.get("last_primary_error_class") or "unknown"
+    failed = int(activity.get("last_1h_failed") or 0)
+    head = "🚨 AI gateway: OpenAI ล่ม และตัวสำรอง Groq ก็ตอบไม่ได้บางครั้ง" if failed else "⚠️ AI gateway ใช้ตัวสำรอง (Groq)"
     lines = [
-        "⚠️ AI gateway ใช้ตัวสำรอง (Groq)",
-        f"ชั่วโมงที่ผ่านมา: {count} ครั้ง · 24 ชม.: {int(activity.get('last_24h') or 0)} ครั้ง",
+        head,
+        f"ชั่วโมงที่ผ่านมา: {count} ครั้ง (ตัวสำรองล้ม {failed}) · 24 ชม.: {int(activity.get('last_24h') or 0)} ครั้ง",
         f"สาเหตุล่าสุด: {REASONS.get(reason, reason)}",
         f"ล่าสุด (UTC): {activity.get('last_at') or '-'}",
-        "แอปยังตอบได้ แต่คำขอ private และโมเดลเฉพาะ subject ไม่ fallback — เช็ก OpenAI",
+        ("คำขอที่ตัวสำรองล้มไม่ได้คำตอบ — " if failed else "แอปยังตอบได้ แต่คำขอ private และโมเดลเฉพาะ subject ไม่ fallback — ") + "เช็ก OpenAI",
     ]
     return "\n".join(lines)
 

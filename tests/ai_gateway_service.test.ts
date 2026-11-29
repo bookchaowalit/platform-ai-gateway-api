@@ -212,7 +212,7 @@ test('status and generate enforce scoped tokens and never expose the provider ke
     assert.equal(body.rate_limit.max_requests_per_minute, 120);
     assert.equal(body.rate_limit.max_concurrent_requests, 8);
     assert.equal(body.budget.decision, 'allow');
-    assert.deepEqual(body.fallback_activity, { last_1h: 0, last_24h: 0, last_at: null, last_primary_error_class: null });
+    assert.deepEqual(body.fallback_activity, { last_1h: 0, last_24h: 0, last_1h_failed: 0, last_at: null, last_primary_error_class: null });
     assert.equal(body.service.contract, 'solo-empire.ai-gateway-service.v1');
 
     const readOnlyGenerate = await post(gateway.url, READ_TOKEN, baseRequest);

@@ -1,6 +1,6 @@
 // Weekly Groq path probe: the gateway code on this commit, the production fallback settings,
 // the real second-provider key, and a primary that cannot be reached. Exit 0 only when the
-// fallback answers on the second provider and private data is still refused.
+// fallback answers on the second provider. (The private-data gate is covered by the unit tests.)
 // Env: FALLBACK_PROBE_API_KEY (the Groq key the gateway uses). Prints no secret and no answer text.
 import { AiGatewayError, generateAi } from '../api/ai_gateway.js';
 
@@ -29,31 +29,25 @@ const env: NodeJS.ProcessEnv = {
   AI_GATEWAY_FALLBACK_REASONING_EFFORT: 'omit',
 };
 
-const request = (privacy: string) => ({
-  route: 'fallback-probe', prompt_version: 'gateway-v1', profile: 'fast', privacy_class: privacy,
+const request = () => ({
+  route: 'fallback-probe', prompt_version: 'gateway-v1', profile: 'fast', privacy_class: 'internal',
   token_budget: 2000, max_output_tokens: 300,
   messages: [{ role: 'user', content: 'ตอบสั้น ๆ หนึ่งประโยค: วันนี้ระบบสำรองพร้อมไหม' }],
 });
 
 const problems: string[] = [];
 try {
-  const { response, telemetry } = await generateAi(request('internal'), env);
+  const { response, telemetry } = await generateAi(request(), env);
   const meta = telemetry.metadata as Record<string, unknown>;
   const text = response.content ?? '';
   console.log(JSON.stringify({ provider: response.provider, model: telemetry.model, fallback_used: response.fallback_used,
     primary_error_class: meta.primary_error_class, latency_ms: telemetry.latency_ms, total_tokens: telemetry.total_tokens,
-    answer_chars: text.length, finish_reason: response.finish_reason, output_tokens: telemetry.output_tokens }));
+    answer_chars: text.length, finish_reason: ['stop', 'length', 'tool_calls'].includes(String(response.finish_reason)) ? response.finish_reason : 'other', output_tokens: telemetry.output_tokens }));
   if (response.provider !== 'groq') problems.push(`answered by ${response.provider}, not groq`);
   if (response.fallback_used !== true) problems.push('fallback_used is not true');
   if (!text.trim()) problems.push('empty answer');
 } catch (error) {
   problems.push(`fallback failed: ${error instanceof AiGatewayError ? `status ${error.status} ${error.message}` : String(error)}`.slice(0, 200));
-}
-try {
-  await generateAi(request('private'), env);
-  problems.push('a private request was answered on the second provider');
-} catch (error) {
-  if (!(error instanceof AiGatewayError && error.status === 403)) problems.push('private request failed in an unexpected way');
 }
 if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
 console.log('fallback probe ok');

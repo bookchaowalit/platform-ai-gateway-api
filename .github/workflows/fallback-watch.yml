@@ -62,6 +62,11 @@ jobs:
           node-version: "22"
           cache: npm
 
+      # Separate step with no secrets in its environment, and no install scripts.
+      - name: Install (no secrets)
+        if: ${{ inputs.mode == 'probe' }}
+        run: npm ci --no-audit --no-fund --ignore-scripts
+
       - name: Groq path probe
         id: probe
         if: ${{ inputs.mode == 'probe' }}
@@ -70,9 +75,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          npm ci --no-audit --no-fund
           set +e
-          npx tsx ops/fallback_probe.mts > "$RUNNER_TEMP/probe.out" 2>&1
+          ./node_modules/.bin/tsx ops/fallback_probe.mts > "$RUNNER_TEMP/probe.out" 2>&1
           code=$?
           set -e
           cat "$RUNNER_TEMP/probe.out" | tee -a "$GITHUB_STEP_SUMMARY"

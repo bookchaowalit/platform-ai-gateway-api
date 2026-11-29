@@ -45,6 +45,15 @@ class AlertText(unittest.TestCase):
         self.assertIn("3 ครั้ง", text)
         self.assertIn("401/403", text)
 
+    def test_failed_fallback_says_no_answer(self):
+        text = fw.alert_text({"last_1h": 2, "last_1h_failed": 2, "last_primary_error_class": "network_error"}) or ""
+        self.assertIn("🚨", text)
+        self.assertIn("ไม่ได้คำตอบ", text)
+
+    def test_redirects_are_not_followed(self):
+        handler = fw._NoRedirect()
+        self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+
     def test_unknown_reason_is_shown_raw(self):
         self.assertIn("weird_class", fw.alert_text({"last_1h": 1, "last_primary_error_class": "weird_class"}) or "")
 
@@ -54,7 +63,7 @@ class Activity(unittest.TestCase):
         sent = []
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, ENV, clear=False), \
-             mock.patch.object(fw.urllib.request, "urlopen", fake_urlopen(body, sent)), \
+             mock.patch.object(fw._OPENER, "open", fake_urlopen(body, sent)), \
              redirect_stdout(out), redirect_stderr(err):
             rc = fw.activity()
         return rc, sent, out.getvalue() + err.getvalue()
