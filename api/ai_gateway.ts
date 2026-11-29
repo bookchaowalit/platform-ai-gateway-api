@@ -205,8 +205,10 @@ interface ProviderTarget {
   apiKey: string;
   tokenParam: AiTokenParam;
   sendTemperature: boolean;
-  /** null = no default effort; 'omit' = never send reasoning_effort, not even the caller's. */
+  /** Default effort when the caller sends none; null = none. */
   reasoningEffort: string | null;
+  /** SPEC-005 AC-05: never send reasoning_effort to this target, not even the caller's (fallback only). */
+  omitReasoningEffort: boolean;
   /** True when this target is a different provider from the primary one. */
   secondProvider: boolean;
 }
@@ -413,6 +415,9 @@ function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fal
   if (!apiKey && (!local || env.NODE_ENV === 'production')) throw invalid();
   // A second provider with no fallback model would never be used: refuse it rather than look protected.
   if (!fallbacks.fast && !fallbacks.balanced && !fallbacks.quality) throw invalid();
+  // Another vendor has other prices: never price its calls with the primary rate card.
+  if (nonNegativeRate(env.AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K) === null
+    || nonNegativeRate(env.AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K) === null) throw invalid();
   const rawTokenParam = (env.AI_GATEWAY_FALLBACK_TOKEN_PARAM || '').trim();
   if (rawTokenParam && rawTokenParam !== 'max_tokens' && rawTokenParam !== 'max_completion_tokens') throw invalid();
   const rawTemperature = (env.AI_GATEWAY_FALLBACK_SEND_TEMPERATURE || '').trim().toLowerCase();
@@ -428,7 +433,8 @@ function readFallbackTarget(env: NodeJS.ProcessEnv, primary: ProviderTarget, fal
     apiKey,
     tokenParam: (rawTokenParam || primary.tokenParam) as AiTokenParam,
     sendTemperature,
-    reasoningEffort: rawEffort || primary.reasoningEffort,
+    reasoningEffort: rawEffort === 'omit' ? null : rawEffort || primary.reasoningEffort,
+    omitReasoningEffort: rawEffort === 'omit',
     secondProvider: true,
   };
 }
@@ -437,7 +443,7 @@ export function fallbackProviderConfigError(env: NodeJS.ProcessEnv): string | nu
   if (!(env.AI_GATEWAY_FALLBACK_BASE_URL || '').trim()) return null;
   try {
     const options = readRequestOptions(env);
-    const primary: ProviderTarget = { name: 'primary', baseUrl: new URL('http://127.0.0.1/'), apiKey: '', tokenParam: options.tokenParam, sendTemperature: options.sendTemperature, reasoningEffort: options.reasoningEffort, secondProvider: false };
+    const primary: ProviderTarget = { name: 'primary', baseUrl: new URL('http://127.0.0.1/'), apiKey: '', tokenParam: options.tokenParam, sendTemperature: options.sendTemperature, reasoningEffort: options.reasoningEffort, omitReasoningEffort: false, secondProvider: false };
     readFallbackTarget(env, primary, fallbackModels(env));
     return null;
   } catch {
@@ -495,6 +501,7 @@ function readConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
     tokenParam: options.tokenParam,
     sendTemperature: options.sendTemperature,
     reasoningEffort: options.reasoningEffort,
+    omitReasoningEffort: false,
     secondProvider: false,
   }, fallbacks);
 
@@ -644,6 +651,8 @@ export interface PrivateRouteConfig {
   routes: Map<string, Set<string>>;
   providerAttested: boolean;
   fallbackAttested: boolean;
+  /** SPEC-005: the second provider needs its own attestation; the old one covered the primary provider only. */
+  secondProviderAttested: boolean;
 }
 
 /**
@@ -654,6 +663,7 @@ export function readPrivateRoutes(env: NodeJS.ProcessEnv = process.env): Private
   const base = {
     providerAttested: flagOn(env.AI_GATEWAY_PROVIDER_PRIVATE_DATA_ATTESTED),
     fallbackAttested: flagOn(env.AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED),
+    secondProviderAttested: flagOn(env.AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED),
   };
   const raw = (env.AI_GATEWAY_PRIVATE_ROUTES_JSON || '').trim();
   if (!raw) return { ...base, state: 'unset', routes: new Map() };
@@ -846,7 +856,7 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
   body[target.tokenParam] = request.maxOutputTokens;
   if (target.sendTemperature) body.temperature = request.temperature;
   // SPEC-005 AC-05: 'omit' drops reasoning_effort for a provider that rejects it.
-  const reasoningEffort = target.reasoningEffort === 'omit' ? null : request.reasoningEffort ?? target.reasoningEffort;
+  const reasoningEffort = target.omitReasoningEffort ? null : request.reasoningEffort ?? target.reasoningEffort;
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
   if (request.responseFormat === 'json_object') body.response_format = { type: 'json_object' };
   if (request.jsonSchemaFormat) body.response_format = request.jsonSchemaFormat;
@@ -865,6 +875,8 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
       providerResponse = await fetch(endpoint(target.baseUrl), {
         method: 'POST',
         headers,
+        // A redirect would re-send the prompt (possibly private) to a host nobody checked or attested.
+        redirect: 'error',
         signal: controller.signal,
         body: JSON.stringify(body),
       });
@@ -955,7 +967,9 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
   const subjectModel = options.modelSubject ? config.subjectModels.get(options.modelSubject)?.[request.profile] : undefined;
   const primaryModel = subjectModel?.model ?? config.models[request.profile];
   // Private data goes to a fallback model only when the owner attested that provider too.
-  const fallbackModel = subjectModel || (request.privacyClass === 'private' && !privateRoutes.fallbackAttested)
+  const privateFallbackAllowed = privateRoutes.fallbackAttested
+    && (!config.fallbackTarget.secondProvider || privateRoutes.secondProviderAttested);
+  const fallbackModel = subjectModel || (request.privacyClass === 'private' && !privateFallbackAllowed)
     ? null
     : config.fallbackModels[request.profile];
   const subjectModelMetadata: AiTelemetryEvent['metadata'] = subjectModel ? { subject_model: true } : {};
@@ -998,6 +1012,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     tokenParam: config.tokenParam,
     sendTemperature: config.sendTemperature,
     reasoningEffort: config.reasoningEffort,
+    omitReasoningEffort: false,
     secondProvider: false,
   };
 

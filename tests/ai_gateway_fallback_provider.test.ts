@@ -35,9 +35,11 @@ const second = {
   AI_GATEWAY_FALLBACK_BASE_URL: 'http://127.0.0.1:23456/api/v1',
   AI_GATEWAY_FALLBACK_API_KEY: 'backup-key',
   AI_GATEWAY_FALLBACK_PROVIDER_NAME: 'backup-provider',
+  AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K: '0.03',
+  AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: '0.06',
 };
 
-type Call = { url: string; auth: string | null; body: any };
+type Call = { url: string; auth: string | null; body: any; redirect: string | undefined };
 
 async function withFetch<T>(primaryStatus: number, run: (calls: Call[]) => Promise<T>): Promise<T> {
   const originalFetch = globalThis.fetch;
@@ -46,7 +48,7 @@ async function withFetch<T>(primaryStatus: number, run: (calls: Call[]) => Promi
     const url = String(input);
     const headers = new Headers(init?.headers);
     const body = JSON.parse(String(init?.body));
-    calls.push({ url, auth: headers.get('authorization'), body });
+    calls.push({ url, auth: headers.get('authorization'), body, redirect: init?.redirect });
     if (body.model === 'test-model') return new Response('nope', { status: primaryStatus });
     return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 2 } }), { status: 200 });
   };
@@ -76,6 +78,11 @@ test('AC-02 AC-04 a primary 5xx goes to the second provider with its own key and
     assert.equal(calls[1].url, 'http://127.0.0.1:23456/api/v1/chat/completions');
     assert.equal(calls[1].auth, 'Bearer backup-key');
     assert.equal(calls[1].body.model, 'backup-model');
+    // A redirect would re-send the prompt to a host nobody checked.
+    assert.equal(calls[0].redirect, 'error');
+    assert.equal(calls[1].redirect, 'error');
+    // Priced with the second provider's own rates: 10 * 0.03 / 1000 + 2 * 0.06 / 1000.
+    assert.equal(result.response.estimated_cost_usd, 0.00042);
     assert.equal(result.response.fallback_used, true);
     assert.equal(result.response.provider, 'backup-provider');
     assert.equal(result.response.model, 'backup-model');
@@ -151,6 +158,8 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
     { ...second, AI_GATEWAY_FALLBACK_TOKEN_PARAM: 'tokens' },
     { ...second, AI_GATEWAY_FALLBACK_SEND_TEMPERATURE: 'maybe' },
     { ...second, AI_GATEWAY_FALLBACK_REASONING_EFFORT: 'HIGH!' },
+    { ...second, AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K: '' },
+    { ...second, AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: undefined },
   ];
   for (const overrides of bad) {
     const e = env(overrides);
@@ -167,6 +176,14 @@ test('AC-06 an incomplete or unsafe second provider refuses startup and fails ge
   assert.equal(serviceConfigurationProblems(env()).includes('AI fallback provider configuration is invalid'), false);
 });
 
+test('AC-05 a primary AI_GATEWAY_REASONING_EFFORT=omit is still a plain default, not a drop switch', async () => {
+  await withFetch(500, async (calls) => {
+    await generateAi({ ...request, reasoning_effort: 'high' }, env({ AI_GATEWAY_REASONING_EFFORT: 'omit' }));
+    assert.equal(calls[0].body.reasoning_effort, 'high');
+    assert.equal(calls[1].body.reasoning_effort, 'high');
+  });
+});
+
 test('AC-07 private data still needs the fallback attestation before reaching the second provider', async () => {
   const privateEnv = env({
     ...second,
@@ -178,8 +195,17 @@ test('AC-07 private data still needs the fallback attestation before reaching th
     await assert.rejects(() => generateAi(privateRequest, privateEnv, { privateRouteSubject: 'meeting-minutes' }));
     assert.equal(calls.length, 1);
   });
+  // The old attestation covered the primary provider only: not enough for the new vendor.
   await withFetch(500, async (calls) => {
-    const result = await generateAi(privateRequest, { ...privateEnv, AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED: 'true' }, { privateRouteSubject: 'meeting-minutes' });
+    await assert.rejects(() => generateAi(privateRequest, { ...privateEnv, AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED: 'true' }, { privateRouteSubject: 'meeting-minutes' }));
+    assert.equal(calls.length, 1);
+  });
+  await withFetch(500, async (calls) => {
+    const result = await generateAi(privateRequest, {
+      ...privateEnv,
+      AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED: 'true',
+      AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED: 'true',
+    }, { privateRouteSubject: 'meeting-minutes' });
     assert.equal(calls.length, 2);
     assert.equal(result.response.provider, 'backup-provider');
   });

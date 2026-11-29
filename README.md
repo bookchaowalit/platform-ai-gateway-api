@@ -84,11 +84,12 @@ OpenAI-compatible provider (OpenRouter, Groq, or another vendor's OpenAI-compati
 | `AI_GATEWAY_FALLBACK_REASONING_EFFORT` | primary's default | `omit` never sends `reasoning_effort` there (not even the caller's); another value replaces the default |
 
 With a second provider set, a primary 401/403 is also retried there (a 429, 5xx, timeout or network error always
-was). The fallback model names and `AI_GATEWAY_FALLBACK_INPUT/OUTPUT_USD_PER_1K` must be that provider's model ids
-and prices. An incomplete setup (bad URL, missing key, no fallback model, bad option) makes the service refuse to
-start. Subject-model calls (SPEC-004) still never fall back. Private requests fall back only with
-`AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED`: re-check the new provider's retention and training settings before
-turning it on. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
+was). The fallback model names must be that provider's model ids, and `AI_GATEWAY_FALLBACK_INPUT/OUTPUT_USD_PER_1K`
+are required (its own prices). An incomplete setup (bad URL, missing key or prices, no fallback model, bad option)
+makes the service refuse to start. Subject-model calls (SPEC-004) still never fall back. Private requests reach the
+second provider only with both `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and
+`AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` (set the second one only after checking that provider's retention
+and training settings). Provider calls never follow redirects. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
 
 ## Tools, images and JSON schema (SPEC-002)
 

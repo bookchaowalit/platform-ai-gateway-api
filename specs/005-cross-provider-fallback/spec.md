@@ -45,15 +45,19 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
   (default `fallback-provider`) when the fallback answered; the failed primary row keeps the primary provider name.
   A failed fallback attempt is reported under the fallback provider name.
 - **AC-05** The fallback body uses `AI_GATEWAY_FALLBACK_TOKEN_PARAM` and `AI_GATEWAY_FALLBACK_SEND_TEMPERATURE` when set
-  (else the primary's values). `AI_GATEWAY_FALLBACK_REASONING_EFFORT=omit` drops `reasoning_effort` from the fallback body;
+  (else the primary's values). `AI_GATEWAY_FALLBACK_REASONING_EFFORT=omit` drops `reasoning_effort` from the fallback body only (the primary's
+  `AI_GATEWAY_REASONING_EFFORT` keeps its old meaning);
   another valid value replaces the default effort; unset inherits.
 - **AC-06** The second provider URL follows the primary URL rules (HTTPS outside local test, no credentials or query).
-  An invalid URL, a missing non-local key, a set URL with no fallback model for any profile, or an invalid option makes
+  An invalid URL, a missing non-local key, a set URL with no fallback model for any profile, missing
+  `AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K` / `_OUTPUT_USD_PER_1K` (another vendor's prices), or an invalid option makes
   `serviceConfigurationProblems` report `AI fallback provider configuration is invalid` (service refuses to start), and
   generate answers 503 if it is ever read while invalid.
-- **AC-07** Private data: unchanged rule — a `private` request falls back only with
-  `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED`. The owner must re-check retention/training for the new provider before
-  turning that on (operator note in README).
+- **AC-07** Private data: with a second provider set, a `private` request falls back only when both
+  `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and the new `AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` are on
+  (the old flag was given for the primary provider and does not cover a new vendor).
+- **AC-09** Provider calls never follow redirects (`redirect: 'error'`): a redirect would re-send the prompt to a host
+  that was never checked. A redirect counts as a network error (retryable).
 - **AC-08** `GET /api/ai/status` adds `fallback_provider: {configured, name, base_url_configured, api_key_configured}`
   and never shows the URL or key.
 
