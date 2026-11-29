@@ -843,3 +843,175 @@ test('registry policy.max_prompt_chars caps the prompt even when the env cap is 
   const lowerEnv = harness({ AI_GATEWAY_MEDIA_MAX_PROMPT_CHARS: '20' }, { registry: capped });
   assert.equal((await lowerEnv.jobs.create(caller, body({ prompt: 'x'.repeat(21) }), {})).status, 400);
 });
+
+// ---------------------------------------------------------------- AC-11 fallback (P1b)
+
+function fallbackRegistry(depth = 1): MediaGenerationRegistry {
+  const r = registry();
+  r.policy.fallback_depth = depth;
+  r.providers['vendor-b'] = { ...r.providers['vendor-a'], credential_env: 'VENDOR_B_KEY' };
+  r.providers['vendor-c'] = { ...r.providers['vendor-a'], credential_env: 'VENDOR_C_KEY' };
+  const a = r.models['a-photo'];
+  r.models['b-photo'] = { ...a, provider: 'vendor-b', provider_model: 'photo-b', extra_params: {}, pricing: { ...a.pricing, usd: { '1:1|standard': 0.02 } } };
+  r.models['c-photo'] = { ...a, provider: 'vendor-c', provider_model: 'photo-c', pricing: { ...a.pricing, usd: { '1:1|standard': 0.01 } } };
+  r.profiles['social-photo'].models = ['a-photo', 'b-photo', 'c-photo'];
+  return r;
+}
+
+function fallbackHarness(env: NodeJS.ProcessEnv = {}, depth = 1): Harness {
+  return harness({ AI_GATEWAY_MEDIA_PROVIDERS: 'vendor-a,vendor-b,vendor-c', ...env }, { registry: fallbackRegistry(depth) });
+}
+
+async function failFirst(h: Harness, code: string, index = 0) {
+  const id = h.sent[index].attempt_id;
+  const lease = (await startLease(h, index)).body as { lease_id: string };
+  assert.equal((await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 1, state: 'submit_started' })).status, 200);
+  const failed = await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 2, state: 'failed', error_code: code });
+  assert.equal(failed.status, 200);
+  return { id, lease };
+}
+
+const signer = { signGetUrl: async (key: string) => ({ url: `https://signed.example/${key}`, expires_at: 'soon' }) };
+const count = (h: Harness, sql: string) => (h.store.db.prepare(sql).get() as { n: number }).n;
+
+test('SPEC-003 AC-11 a retryable failure on a single request reserves, dispatches and runs the next model', async () => {
+  const h = fallbackHarness();
+  const created = await h.jobs.create(caller, body(), {});
+  const requestId = (created.body as { id: string }).id;
+  assert.equal((created.body as { reserved_usd: number }).reserved_usd, 0.04, 'only the first pick is reserved at create');
+  await failFirst(h, 'provider_error');
+
+  assert.equal(h.sent.length, 2, 'the fallback attempt was enqueued after commit');
+  const next = attemptRow(h, h.sent[1].attempt_id);
+  assert.deepEqual({ model: next.model_id, status: next.status, reserved: next.reserved_usd, no: next.attempt_no, dispatch: next.dispatch_state },
+    { model: 'b-photo', status: 'queued', reserved: 0.02, no: 2, dispatch: 'sent' });
+  assert.equal((h.store.db.prepare('SELECT reserved_usd FROM media_requests WHERE id = ?').get(requestId) as { reserved_usd: number }).reserved_usd, 0.06);
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_request_payloads'), 1, 'payload kept while a fallback runs');
+
+  const mid = (await h.jobs.read(caller, requestId, signer)).body as { status: string; attempts: Array<{ model: string; status: string; error?: { code: string } }> };
+  assert.equal(mid.status, 'running');
+  assert.deepEqual(mid.attempts.map((a) => [a.model, a.status, a.error?.code]), [['a-photo', 'failed', 'provider_error'], ['b-photo', 'queued', undefined]]);
+
+  // The fallback lease carries the payload and the fallback model's own mapped params.
+  const lease = await startLease(h, 1);
+  assert.equal(lease.status, 200);
+  const granted = lease.body as { lease_id: string; payload: { prompt: string }; attempt: { model_id: string; object_key_prefix: string } };
+  assert.equal(granted.attempt.model_id, 'b-photo');
+  assert.equal(granted.payload.prompt, PROMPT);
+  const id = h.sent[1].attempt_id;
+  await h.jobs.report(id, { lease_id: granted.lease_id, report_seq: 1, state: 'submit_started' });
+  assert.equal((await h.jobs.report(id, {
+    lease_id: granted.lease_id, report_seq: 2, state: 'completed',
+    assets: [{ object_key: `${granted.attempt.object_key_prefix}b.png`, media_type: 'image/png', bytes: 9, sha256: 'b'.repeat(64) }],
+  })).status, 200);
+  const done = (await h.jobs.read(caller, requestId, signer)).body as { status: string; error?: unknown; settled_usd: number; attempts: unknown[] };
+  assert.equal(done.status, 'completed');
+  assert.equal(done.error, undefined);
+  assert.equal(done.attempts.length, 2);
+  assert.equal(done.settled_usd, 0.06, 'the failed paid attempt and the fallback each settle once');
+  assert.equal(count(h, "SELECT COUNT(*) AS n FROM ai_run_telemetry WHERE route = 'media.image'"), 2);
+});
+
+test('SPEC-003 AC-11 fallback_depth caps the extra attempts; a timeout (attempt TTL) also falls back', async () => {
+  const h = fallbackHarness();
+  const created = await h.jobs.create(caller, body(), {});
+  const requestId = (created.body as { id: string }).id;
+  const first = h.sent[0].attempt_id;
+  const lease = (await startLease(h)).body as { lease_id: string };
+  await h.jobs.report(first, { lease_id: lease.lease_id, report_seq: 1, state: 'submit_started' });
+  h.clock.now += 61 * 60_000;
+  await h.jobs.housekeeping();
+  assert.equal(attemptRow(h, first).error_code, 'timeout');
+  assert.equal(h.sent.length, 2, 'housekeeping dispatched the fallback');
+  assert.equal(attemptRow(h, h.sent[1].attempt_id).model_id, 'b-photo');
+  await failFirst(h, 'provider_error', 1);
+  assert.equal(h.sent.length, 2, 'depth 1: no third attempt even though c-photo is routable');
+  const view = (await h.jobs.read(caller, requestId, signer)).body as { status: string; error: { code: string }; attempts: Array<{ error: { code: string } }> };
+  assert.equal(view.status, 'failed');
+  assert.deepEqual(view.attempts.map((a) => a.error.code), ['timeout', 'provider_error']);
+  assert.equal(view.error.code, 'provider_error');
+  h.clock.now += 61 * 60_000;
+  await h.jobs.housekeeping();
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_request_payloads'), 0, 'purged once no fallback can follow');
+});
+
+test('SPEC-003 AC-11 content_policy (and other non-retryable codes) are final: no fallback, provider text never echoed', async () => {
+  for (const code of ['content_policy', 'invalid_input', 'invalid_response', 'submit_unknown']) {
+    const h = fallbackHarness();
+    const created = await h.jobs.create(caller, body(), {});
+    await failFirst(h, code);
+    assert.equal(h.sent.length, 1, code);
+    assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempts'), 1, code);
+    const view = (await h.jobs.read(caller, (created.body as { id: string }).id, signer)).body as { status: string; error: { code: string } };
+    assert.equal(view.status, 'failed', code);
+    assert.deepEqual(view.error, { code }, code);
+  }
+});
+
+test('SPEC-003 AC-11 compare requests never fall back', async () => {
+  const h = fallbackHarness();
+  const created = await h.jobs.create(caller, body(), {});
+  // compare admission is not open yet (P1b); flip the stored mode to exercise the settle path.
+  h.store.db.prepare("UPDATE media_requests SET mode = 'compare' WHERE id = ?").run((created.body as { id: string }).id);
+  await failFirst(h, 'provider_error');
+  assert.equal(h.sent.length, 1);
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempts'), 1);
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempt_fallbacks'), 0);
+});
+
+test('SPEC-003 AC-11 a fallback that cannot reserve its price ends the request failed with budget_exceeded', async () => {
+  // 0.04 settles for the failed paid attempt; 0.005 left fits neither b-photo (0.02) nor c-photo (0.01).
+  const h = fallbackHarness({ AI_GATEWAY_MEDIA_MONTHLY_BUDGET_USD: '0.045' }, 2);
+  const created = await h.jobs.create(caller, body(), {});
+  await failFirst(h, 'provider_error');
+  assert.equal(h.sent.length, 1, 'nothing enqueued');
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempts'), 1, 'no unreserved attempt written');
+  const view = (await h.jobs.read(caller, (created.body as { id: string }).id, signer)).body as { status: string; error: { code: string }; attempts: Array<{ error: { code: string } }> };
+  assert.equal(view.status, 'failed');
+  assert.deepEqual(view.error, { code: 'budget_exceeded' });
+  assert.equal(view.attempts[0].error.code, 'provider_error');
+});
+
+test('SPEC-003 AC-11 a fallback is re-routed at failure time: a model now unavailable or param-incompatible is skipped', async () => {
+  // b-photo has no extra params, so a request with params.seed can only fall back to c-photo.
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body({ params: { seed: 5 } }), {});
+  await failFirst(h, 'provider_error');
+  assert.equal(attemptRow(h, h.sent[1].attempt_id).model_id, 'c-photo');
+  // A subject allow-list now excluding the remaining models stops the fallback.
+  const restricted = fallbackHarness({ AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON: JSON.stringify({ 'client-a': ['a-photo'] }) });
+  await restricted.jobs.create(caller, body(), {});
+  await failFirst(restricted, 'provider_error');
+  assert.equal(restricted.sent.length, 1);
+});
+
+test('SPEC-003 AC-11 a duplicate failed report creates exactly one fallback', async () => {
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body(), {});
+  const { id, lease } = await failFirst(h, 'provider_error');
+  const again = await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 2, state: 'failed', error_code: 'provider_error' });
+  const later = await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 3, state: 'failed', error_code: 'provider_error' });
+  assert.equal(again.status, 409);
+  assert.equal(later.status, 409);
+  h.clock.now += 61 * 60_000;
+  await h.jobs.housekeeping();
+  assert.equal(count(h, 'SELECT COUNT(*) AS n FROM media_attempt_fallbacks'), 1);
+  assert.equal(count(h, "SELECT COUNT(*) AS n FROM media_attempts WHERE model_id = 'b-photo'"), 1);
+  assert.equal(new Set(h.sent.map((m) => m.attempt_id)).size, 2);
+});
+
+test('SPEC-003 AC-11 a failed enqueue of a fallback is re-sent by housekeeping (rule 7)', async () => {
+  const h = fallbackHarness();
+  await h.jobs.create(caller, body(), {});
+  const id = h.sent[0].attempt_id;
+  const lease = (await startLease(h)).body as { lease_id: string };
+  await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 1, state: 'submit_started' });
+  h.failEnqueue.value = true;
+  await h.jobs.report(id, { lease_id: lease.lease_id, report_seq: 2, state: 'failed', error_code: 'provider_error' });
+  const pending = h.store.db.prepare("SELECT id, dispatch_state FROM media_attempts WHERE model_id = 'b-photo'").get() as { id: string; dispatch_state: string };
+  assert.equal(pending.dispatch_state, 'pending');
+  h.failEnqueue.value = false;
+  h.clock.now += 20_000;
+  await h.jobs.housekeeping();
+  assert.equal(h.sent.at(-1)?.attempt_id, pending.id);
+});
