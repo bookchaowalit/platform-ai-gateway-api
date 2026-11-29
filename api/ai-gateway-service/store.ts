@@ -137,3 +137,47 @@ export function openTelemetryStore(path: string, migrationSql: string): Telemetr
     },
   };
 }
+
+export interface FallbackActivity {
+  /** Runs that went to the fallback model (answered or failed) in the last hour / 24 hours. */
+  last_1h: number;
+  last_24h: number;
+  /** Of last_1h, the runs where the fallback failed too (no answer reached the caller). */
+  last_1h_failed: number;
+  /** UTC `YYYY-MM-DD HH:MM:SS` of the newest fallback run in the last 24 hours, or null. */
+  last_at: string | null;
+  /** Why the primary failed on that newest run (an error class such as provider_auth), or null. */
+  last_primary_error_class: string | null;
+}
+
+const ERROR_CLASS = /^[a-z0-9_]{1,40}$/;
+
+/**
+ * Content-free fallback counters for /api/ai/status, so an outside watcher can alert when the
+ * primary provider is failing over. Reads only scalar metadata that telemetry already stores.
+ */
+export function fallbackActivity(db: DatabaseSync): FallbackActivity {
+  const row = db.prepare(`
+    SELECT
+      COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 hour') THEN 1 ELSE 0 END), 0) AS last_1h,
+      COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 hour') AND status = 'error' THEN 1 ELSE 0 END), 0) AS last_1h_failed,
+      COUNT(*) AS last_24h,
+      MAX(created_at) AS last_at
+    FROM ai_run_telemetry
+    WHERE created_at >= datetime('now', '-24 hours')
+      AND json_extract(metadata_json, '$.fallback_used') = 1
+  `).get() as { last_1h: number; last_1h_failed: number; last_24h: number; last_at: string | null };
+  let lastClass: string | null = null;
+  if (row.last_at) {
+    const latest = db.prepare(`
+      SELECT json_extract(metadata_json, '$.primary_error_class') AS error_class
+      FROM ai_run_telemetry
+      WHERE created_at >= datetime('now', '-24 hours')
+        AND json_extract(metadata_json, '$.fallback_used') = 1
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get() as { error_class: unknown } | undefined;
+    const value = latest?.error_class;
+    lastClass = typeof value === 'string' && ERROR_CLASS.test(value) ? value : null;
+  }
+  return { last_1h: Number(row.last_1h), last_24h: Number(row.last_24h), last_1h_failed: Number(row.last_1h_failed), last_at: row.last_at ?? null, last_primary_error_class: lastClass };
+}

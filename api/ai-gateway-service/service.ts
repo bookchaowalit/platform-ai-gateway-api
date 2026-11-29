@@ -3,7 +3,7 @@
  *
  * Exposes only:
  *   GET  /healthz          no auth, no configuration detail
- *   GET  /api/ai/status    scope api:read
+ *   GET  /api/ai/status    scope api:read (includes content-free fallback_activity counters)
  *   POST /api/ai/generate  scope ai:generate
  *   POST /api/media/route  scope ai:generate (metadata-only transcription routing)
  *   /api/ai/media/*, /internal/media/*  SPEC-003 image/video generation (api/media/http.ts)
@@ -25,7 +25,7 @@ import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../
 import { createScopedTokenAuthenticator, type AuthResult } from '../auth.js';
 import { decideMediaRoute, MediaRouteError, parseMediaRouteInput } from '../media_router.js';
 import { captureError } from './sentry.js';
-import type { TelemetryStore } from './store.js';
+import { fallbackActivity, type TelemetryStore } from './store.js';
 import { createWorkspaceJwtAuthenticator, type WorkspaceAuthResult } from '../workspace_auth.js';
 import { createIdentityAuthenticator } from '../identity_auth.js';
 import type { JWTVerifyGetKey } from 'jose';
@@ -429,6 +429,7 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
       return sendJson(res, 200, {
         ...getAiGatewayStatus(env, privateRouteSubject(result)),
         budget: getAiBudgetStatus(store.db, env),
+        fallback_activity: fallbackActivity(store.db),
         rate_limit: rateLimiter.status(),
         media: media.status(result),
         service: {

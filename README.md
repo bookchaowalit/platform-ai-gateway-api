@@ -92,6 +92,23 @@ second provider only with both `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and
 `AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` (set the second one only after checking that provider's retention
 and training settings). Provider calls never follow redirects. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
 
+### Fallback watch
+
+`GET /api/ai/status` carries `fallback_activity` (`last_1h`, `last_1h_failed`, `last_24h`, `last_at`,
+`last_primary_error_class`): content-free counts of runs answered on the fallback model, read from
+telemetry. `.github/workflows/fallback-watch.yml` runs from the jobs queue in two modes:
+
+- `activity`, hourly (`ai-fallback-watch`): sends a Telegram alert when the last hour had any
+  fallback run, with the reason (`provider_auth` = the primary key was refused, `network_error`, …).
+- `probe`, weekly on Monday (`ai-fallback-probe`): runs this commit's gateway code against the
+  real Groq key with an unreachable primary (`ops/fallback_probe.mts`), and alerts when the
+  fallback no longer answers (the private-data gate stays covered by the unit tests).
+
+Both post uptime heartbeats of the same names. Repository secrets: `GATEWAY_STATUS_TOKEN`
+(`api:read`, subject `fallback-watch`), `FALLBACK_PROBE_API_KEY` (the Railway
+`AI_GATEWAY_FALLBACK_API_KEY`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `HEARTBEAT_TOKEN`. Keep the
+probe's fallback settings in step with the Railway `AI_GATEWAY_FALLBACK_*` variables.
+
 ## Tools, images and JSON schema (SPEC-002)
 
 `POST /api/ai/generate` also accepts, all optional and additive (text-only callers are unchanged):
