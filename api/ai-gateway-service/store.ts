@@ -16,7 +16,7 @@ import type { AiTelemetryEvent } from '../ai_gateway.js';
 
 export const TELEMETRY_MIGRATION_FILE = '025_ai_run_telemetry.sql';
 /** Run in this order on every start; each file is idempotent (CREATE ... IF NOT EXISTS, no ALTER). SPEC-003 §4.4. */
-export const MIGRATION_FILES = [TELEMETRY_MIGRATION_FILE, '026_media_generation.sql'] as const;
+export const MIGRATION_FILES = [TELEMETRY_MIGRATION_FILE, '026_media_generation.sql', '027_media_fallback.sql'] as const;
 
 const REQUIRED_COLUMNS = [
   'run_id', 'route', 'prompt_version', 'provider', 'model', 'input_tokens', 'output_tokens',

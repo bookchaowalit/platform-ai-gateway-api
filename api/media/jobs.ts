@@ -8,6 +8,10 @@
  * - Terminal states are absorbing (rule 3); submit intent is reported before the paid call
  *   (rule 4); leases, slots and heartbeats follow rule 5; one attempt TTL closes the rest (rule 6);
  *   dispatch retries back off (rule 7).
+ * - Fallback (§3.4 rule 5, AC-11): a `single` attempt that fails `provider_error` or `timeout`
+ *   creates the next model's attempt in the same transaction that closes it, re-routed at that
+ *   moment and reserved first (AC-06); `media_attempt_fallbacks` keys the decision by the failed
+ *   attempt so a duplicate report cannot create two.
  *
  * Every method returns an HTTP-shaped {status, body} so the service only routes. Bodies never carry
  * prompt text except the decrypted payload in a lease response to the worker.
@@ -33,8 +37,10 @@ import {
   type SignedQueueMessage,
 } from './crypto.js';
 import {
+  MEDIA_OUTPUT_FORMATS,
   routeMediaGeneration,
   validateMediaGenerationRegistry,
+  type MediaOutputFormat,
   type MediaGenerationRegistry,
   type MediaKind,
   type MediaPrivacyClass,
@@ -112,6 +118,7 @@ interface AttemptRow {
   lease_history: string;
   cancel_requested_at: string | null;
   error_code: string | null;
+  attempt_no: number;
   created_at: string;
   updated_at: string;
 }
@@ -137,7 +144,12 @@ const TERMINAL: ReadonlySet<AttemptStatus> = new Set(['completed', 'failed', 'ca
 const ERROR_CODES = new Set([
   'content_policy', 'provider_error', 'invalid_input', 'invalid_response', 'budget_exceeded', 'timeout',
   'submit_unknown', 'lease_exhausted', 'dispatch_error', 'payload_unavailable', 'cancelled',
+  // Final codes (never fall back): the provider refused the call itself (auth, permission, not found),
+  // or the paid output could not be stored.
+  'provider_rejected', 'storage_error',
 ]);
+/** §3.4 rule 5: only these failures may move a `single` request to the next model. Never content_policy (no policy shopping). */
+const RETRYABLE_CODES: ReadonlySet<string> = new Set(['provider_error', 'timeout']);
 const ALLOWED_FIELDS = new Set([
   'kind', 'mode', 'blind', 'profile', 'models', 'n_models', 'prompt', 'negative_prompt', 'aspect', 'resolution', 'n',
   'seconds', 'audio', 'format', 'references', 'params', 'route', 'privacy_class', 'purpose', 'dry_run', 'expected_reserved_usd',
@@ -256,6 +268,14 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
   }
 
   const now = () => deps.now();
+  // Never look inside an unvalidated registry (it may even be JSON null): media stays off with a reported problem.
+  const credentialProviders = new Map(registryProblems.length ? [] : Object.entries(registry.providers).map(([id, p]) => [p.credential_env, id]));
+  /** The gateway never holds provider keys: a credential counts as present when its provider is listed in AI_GATEWAY_MEDIA_PROVIDERS. */
+  const hasCredential = (envName: string) => providersAvailable.has(credentialProviders.get(envName) ?? '');
+  /** Own properties only: a subject named constructor / __proto__ must not hit the prototype. */
+  function subjectAllowList(subjectKey: string): string[] | undefined {
+    return subjectModels && subjectModels !== 'invalid' && Object.hasOwn(subjectModels, subjectKey) ? subjectModels[subjectKey] : undefined;
+  }
 
   // ---------------------------------------------------------------- validation (AC-03)
 
@@ -305,6 +325,7 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       if (!caps || registry.models[id].kind !== kind) return false;
       if (!caps.aspects.includes(finalAspect) || !caps.resolutions.includes(finalResolution)) return false;
       if (kind === 'image' && (finalN as number) > (caps.max_n ?? 1)) return false;
+      if (kind === 'image' && !(caps.formats ?? MEDIA_OUTPUT_FORMATS).includes(format as MediaOutputFormat)) return false;
       if (kind === 'video' && !(caps.seconds ?? []).includes(finalSeconds as number)) return false;
       return true;
     });
@@ -345,10 +366,14 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     (id, subject_key, subject, workspace_id, kind, mode, blind, profile, route, status, reserved_usd, settled_usd, prompt_sha256, request_hash, idempotency_key, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, 'single', 0, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?)`);
   const insertPayload = db.prepare(`INSERT INTO media_request_payloads (request_id, ciphertext, nonce, key_id, created_at, purge_after) VALUES (?, ?, ?, ?, ?, ?)`);
-  const insertAttempt = db.prepare(`INSERT INTO media_attempts
+  const insertAttemptNo = db.prepare(`INSERT INTO media_attempts
     (id, request_id, subject_key, attempt_no, model_id, provider_id, provider_model, adapter, status, dispatch_state, dispatch_tries, dispatch_no, next_dispatch_at,
      units, unit_price_usd, cost_source, cancel_policy, expected_outputs, reserved_usd, created_at, updated_at)
-    VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'queued', 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertRoute = db.prepare('INSERT INTO media_request_routes (request_id, route_json, created_at) VALUES (?, ?, ?)');
+  /** The provider params an attempt was priced with, frozen next to its reservation (a later registry cannot change the run). */
+  const insertAttemptParams = db.prepare('INSERT INTO media_attempt_params (attempt_id, mapped_params_json) VALUES (?, ?)');
+  const selectAttemptParams = db.prepare('SELECT mapped_params_json FROM media_attempt_params WHERE attempt_id = ?');
 
   function existingResponse(row: RequestRow): MediaResult {
     const attempts = (db.prepare('SELECT COUNT(*) AS n FROM media_attempts WHERE request_id = ?').get(row.id) as { n: number }).n;
@@ -363,12 +388,10 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     if (options.idempotencyKey !== undefined && !IDEMPOTENCY_KEY.test(options.idempotencyKey)) return problem(400, 'invalid_request', { detail: 'Idempotency-Key is invalid' });
     const subjectKey = aiBudgetKey(caller);
     const budgetCaller = { subject: caller.subject, workspace: caller.workspace };
-    // Own properties only: a subject named constructor / __proto__ must not hit the prototype.
-    const allowedModels = subjectModels && subjectModels !== 'invalid' && Object.hasOwn(subjectModels, subjectKey) ? subjectModels[subjectKey] : undefined;
-    const credentialProviders = new Map(Object.entries(registry.providers).map(([id, p]) => [p.credential_env, id]));
+    const allowedModels = subjectAllowList(subjectKey);
     const routeOnce = (budgetAllows: (usd: number) => boolean) => routeMediaGeneration(registry, request, {
       now: now(),
-      hasCredential: (envName) => providersAvailable.has(credentialProviders.get(envName) ?? ''),
+      hasCredential,
       subjectAllowsModel: (id) => allowedModels === undefined || allowedModels.includes(id),
       budgetAllows,
     });
@@ -393,6 +416,10 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
         mappedParams[id] = { ...model.param_map.aspect[request.aspect], ...model.param_map.resolution[resolution] };
       }
     }
+    const routeJson = JSON.stringify({
+      kind: request.kind, profile: request.profile ?? null, models: request.models ?? null, aspect: request.aspect,
+      resolution, n: request.n ?? null, seconds: request.seconds ?? null, format: request.format, privacy_class: request.privacy_class,
+    });
     const sealed = await sealPayload(deps.payloadKeys as PayloadKeys, requestId, {
       prompt: request.prompt, negative_prompt: request.negative_prompt, params: request.params, format: request.format,
       n: request.n, seconds: request.seconds, mapped_params: mappedParams,
@@ -432,14 +459,16 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
             insertRequest.run(requestId, subjectKey, caller.subject, caller.workspace ?? '', request.kind, request.profile ?? null, request.route,
               reserved, promptHash, requestHash, options.idempotencyKey ?? null, iso(at), iso(at));
             insertPayload.run(requestId, sealed.ciphertext, sealed.nonce, sealed.key_id, iso(at), iso(at.getTime() + PAYLOAD_MAX_AGE_MS));
+            insertRoute.run(requestId, routeJson, iso(at));
             for (const pick of routed.selected) {
               const attemptId = randomId();
               attemptIds.push(attemptId);
               const pricing = registry.models[pick.model_id].pricing;
-              insertAttempt.run(attemptId, requestId, subjectKey, pick.model_id, pick.provider_id, pick.provider_model,
+              insertAttemptNo.run(attemptId, requestId, subjectKey, 1, pick.model_id, pick.provider_id, pick.provider_model,
                 registry.providers[pick.provider_id].adapter, randomId(12), iso(at),
                 pick.units, pick.unit_price_usd, pricing.cost_source, pricing.cancel_policy,
                 request.kind === 'image' ? (request.n ?? 1) : 1, pick.reserved_usd, iso(at), iso(at));
+              insertAttemptParams.run(attemptId, JSON.stringify(pick.mapped_params));
             }
             outcome = {
               status: 202,
@@ -583,8 +612,113 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       status: status === 'completed' ? 'success' : 'error',
       metadata,
     });
+    if (status === 'failed' && errorCode && RETRYABLE_CODES.has(errorCode)) scheduleFallback(attempt, request, at);
     refreshRequest(attempt.request_id);
     return true;
+  }
+
+  // ---------------------------------------------------------------- fallback (§3.4 rule 5, AC-11)
+
+  const selectRoute = db.prepare('SELECT route_json FROM media_request_routes WHERE request_id = ?');
+  const claimFallback = db.prepare(`INSERT OR IGNORE INTO media_attempt_fallbacks (failed_attempt_id, request_id, outcome, created_at) VALUES (?, ?, 'pending', ?)`);
+  const resolveFallback = db.prepare('UPDATE media_attempt_fallbacks SET outcome = ?, next_attempt_id = ? WHERE failed_attempt_id = ?');
+  const setRouteError = db.prepare('UPDATE media_request_routes SET error_code = ? WHERE request_id = ?');
+  const addRequestReservation = db.prepare('UPDATE media_requests SET reserved_usd = reserved_usd + ?, updated_at = ? WHERE id = ?');
+  /** Fallback attempts created inside a transaction; dispatched once it has committed. */
+  const fallbackQueue: string[] = [];
+  /**
+   * The caller's params of a request, opened from its payload before the (synchronous) transaction that
+   * may decide a fallback, so each candidate is checked against the CURRENT registry allow-list. A request
+   * without an entry (payload purged or unreadable) gets no fallback: a lease could not run it anyway.
+   */
+  const fallbackParams = new Map<string, Record<string, unknown>>();
+
+  /** Open the payload's params for a possible fallback; only when the failure could fall back. */
+  async function loadFallbackParams(requestId: string, code: unknown): Promise<void> {
+    if (typeof code !== 'string' || !RETRYABLE_CODES.has(code) || !deps.payloadKeys || registryProblems.length) return;
+    if (registry.policy.fallback_depth < 1) return;
+    const row = selectPayload.get(requestId) as { ciphertext: Uint8Array; nonce: string; key_id: string } | undefined;
+    if (!row) return;
+    try {
+      const payload = await openPayload(deps.payloadKeys, requestId, row) as Record<string, unknown>;
+      fallbackParams.set(requestId, isObject(payload.params) ? payload.params : {});
+    } catch (caught) {
+      if (!(caught instanceof PayloadUnavailableError)) throw caught;
+    }
+  }
+
+  /**
+   * Runs inside the transaction that closed `failed` with a retryable code. Re-routes now (enabled,
+   * credential, subject allow-list, price and budget as they are at this moment), skipping models this
+   * request already tried, and inserts the next attempt with its reservation in the same transaction,
+   * so the payload is never purged while a fallback can still follow (§4.4 purge rule).
+   */
+  function scheduleFallback(failed: AttemptRow, request: RequestRow, at: Date): void {
+    if (request.mode !== 'single' || registryProblems.length) return;
+    const routeRow = selectRoute.get(request.id) as { route_json: string } | undefined;
+    if (!routeRow) return; // created before fallback state existed
+    const attempts = selectAttemptsOfRequest.all(request.id) as unknown as AttemptRow[];
+    // fallback_depth = the most extra attempts one request may get.
+    if (attempts.length - 1 >= registry.policy.fallback_depth) return;
+    // Kill switch: no new provider work is admitted while media is off.
+    if (problems().length) return;
+    // Durable and decided once: this runs in the transaction that closes `failed` (settleInside), and the
+    // primary key on the failed attempt id makes any redelivery a no-op; a rollback undoes both together.
+    if (Number(claimFallback.run(failed.id, request.id, iso(at)).changes) !== 1) return;
+    const params = fallbackParams.get(request.id);
+    if (!params) {
+      resolveFallback.run('no_candidate', null, failed.id);
+      return;
+    }
+    const route = JSON.parse(routeRow.route_json) as {
+      kind: MediaKind; profile: string | null; models: string[] | null; aspect: string; resolution: string;
+      n: number | null; seconds: number | null; format?: MediaOutputFormat; privacy_class: MediaPrivacyClass;
+    };
+    const tried = new Set(attempts.map((a) => a.model_id));
+    const allowList = subjectAllowList(request.subject_key);
+    const budgetCaller = { subject: request.subject, workspace: request.workspace_id || undefined };
+    let budgetRefused = false;
+    const routed = routeMediaGeneration(registry, {
+      kind: route.kind, mode: 'single', profile: route.profile ?? undefined, models: route.models ?? undefined, aspect: route.aspect,
+      resolution: route.resolution, n: route.n ?? undefined, seconds: route.seconds ?? undefined, format: route.format ?? 'png', privacy_class: route.privacy_class,
+    }, {
+      now: at,
+      hasCredential,
+      // Already-tried models, and models whose CURRENT extra_params no longer allow the caller's params,
+      // drop out here, before price and budget.
+      subjectAllowsModel: (id) => !tried.has(id) && paramsAllowed(id, params) === null && (allowList === undefined || allowList.includes(id)),
+      budgetAllows: (usd) => {
+        const ok = checkMediaBudget(db, env, budgetCaller, usd).ok;
+        if (!ok) budgetRefused = true;
+        return ok;
+      },
+    });
+    const pick = routed.selected[0];
+    if (!pick) {
+      // AC-06: a fallback that cannot reserve its price ends the request failed / budget_exceeded.
+      const outcome = budgetRefused ? 'budget_exceeded' : 'no_candidate';
+      resolveFallback.run(outcome, null, failed.id);
+      if (budgetRefused) setRouteError.run('budget_exceeded', request.id);
+      return;
+    }
+    const attemptId = randomId();
+    const pricing = registry.models[pick.model_id].pricing;
+    insertAttemptNo.run(attemptId, request.id, request.subject_key, failed.attempt_no + 1, pick.model_id, pick.provider_id, pick.provider_model,
+      registry.providers[pick.provider_id].adapter, randomId(12), iso(at),
+      pick.units, pick.unit_price_usd, pricing.cost_source, pricing.cancel_policy,
+      request.kind === 'image' ? (route.n ?? 1) : 1, pick.reserved_usd, iso(at), iso(at));
+    insertAttemptParams.run(attemptId, JSON.stringify(pick.mapped_params));
+    addRequestReservation.run(pick.reserved_usd, iso(at), request.id);
+    resolveFallback.run('created', attemptId, failed.id);
+    fallbackQueue.push(attemptId);
+  }
+
+  /** Enqueue fallback attempts after their transaction committed; a lost send is re-sent by housekeeping (rule 7). */
+  async function flushFallbacks(): Promise<void> {
+    if (fallbackQueue.length === 0) return;
+    const ids = fallbackQueue.splice(0);
+    if (problems().length) return;
+    await dispatch(ids);
   }
 
   function costIfClosedNow(attempt: AttemptRow): number {
@@ -647,6 +781,8 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     // webhooks and cancels of jobs already at the provider continue. Nothing is granted, so the
     // worker retries later.
     if (reason === 'start' && problems().length) return problem(503, 'media_disabled');
+    // An unusable registry cannot be read at all (every reason): refuse, the worker retries later.
+    if (registryProblems.length) return problem(503, 'media_disabled');
     if (payloadNeeded && !deps.payloadKeys) return problem(503, 'media_disabled');
     // The model or provider was removed by a later registry deploy: refuse before granting, retry later.
     if (!registry.models[attempt.model_id] || !registry.providers[attempt.provider_id]) return problem(503, 'media_disabled', { detail: 'model is not in the current registry' });
@@ -724,6 +860,9 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       }
     }
     const mappedByModel = (payload?.mapped_params ?? {}) as Record<string, Record<string, unknown>>;
+    // Attempts admitted after migration 027 carry their own frozen params; older ones use the payload's map.
+    const frozenRow = selectAttemptParams.get(fresh.id) as { mapped_params_json: string } | undefined;
+    const attemptParams = frozenRow ? JSON.parse(frozenRow.mapped_params_json) as Record<string, unknown> : (mappedByModel[fresh.model_id] ?? {});
     const jobPayload = payload ? { prompt: payload.prompt, negative_prompt: payload.negative_prompt, params: payload.params, format: payload.format, n: payload.n, seconds: payload.seconds } : undefined;
     return {
       status: 200,
@@ -736,7 +875,7 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
           provider_id: fresh.provider_id,
           provider_model: fresh.provider_model || model.provider_model,
           adapter: fresh.adapter || registry.providers[fresh.provider_id].adapter,
-          ...(payload ? { mapped_params: mappedByModel[fresh.model_id] ?? {} } : {}),
+          ...(payload ? { mapped_params: attemptParams } : {}),
           kind: request.kind,
           units: fresh.units,
           idempotency_key: fresh.id,
@@ -781,6 +920,10 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     const kind = (selectRequest.get(first.request_id) as unknown as RequestRow).kind;
     const prefix = `${kind === 'image' ? 'images' : 'videos'}/${await subjectHash(subjectHashKey, first.subject_key)}/`;
     const at = now();
+    // The payload is opened only for a report whose lease already checks out (current lease id, not
+    // expired, growing report_seq); decideReport re-checks all of it inside the transaction.
+    const leaseOk = first.lease_id !== null && constantTimeEqual(first.lease_id, leaseId) && !leaseExpired(first, at) && (seq as number) > first.report_seq;
+    if (state === 'failed' && leaseOk && !TERMINAL.has(first.status)) await loadFallbackParams(first.request_id, raw.error_code);
 
     db.exec('BEGIN IMMEDIATE');
     let result: MediaResult;
@@ -791,9 +934,13 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       db.exec('COMMIT');
     } catch (caught) {
       db.exec('ROLLBACK');
+      fallbackQueue.splice(0); // rolled back with the transaction; nothing to send
       throw caught;
+    } finally {
+      fallbackParams.delete(first.request_id);
     }
     if (refreshId) refreshRequest(refreshId);
+    await flushFallbacks();
     return result;
   }
 
@@ -872,7 +1019,8 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       }
       case 'failed': {
         const code = raw.error_code;
-        if (typeof code !== 'string' || !ERROR_CODES.has(code)) return fail(400, 'invalid_request');
+        // detail lets a newer worker tell an unknown code from a malformed report (rollout safety).
+        if (typeof code !== 'string' || !ERROR_CODES.has(code)) return fail(400, 'invalid_request', { detail: 'unknown_error_code' });
         if (code === 'submit_unknown') addFlag.run('submit_unknown', attempt.id, 'submit_unknown');
         if (raw.provider_charged !== undefined && raw.provider_charged !== false) return fail(400, 'invalid_request');
         // The worker saw the provider refuse the job (an HTTP rejection), so nothing was generated or billed.
@@ -910,6 +1058,7 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
   // ---------------------------------------------------------------- reads (AC-12)
 
   const selectAssets = db.prepare('SELECT * FROM media_assets WHERE attempt_id = ? ORDER BY created_at, id');
+  const selectRouteError = db.prepare('SELECT error_code FROM media_request_routes WHERE request_id = ?');
 
   async function read(caller: MediaCaller, requestId: string, signer: MediaSigner, kinds?: ReadonlyArray<MediaKind>): Promise<MediaResult> {
     const notFound = problem(404, 'not_found');
@@ -920,6 +1069,12 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     if (kinds && !kinds.includes(request.kind)) return notFound;
     const at = now();
     const attempts = selectAttemptsOfRequest.all(requestId) as unknown as AttemptRow[];
+    const status = deriveStatus(attempts);
+    // AC-11: a failed request names why it ended — budget_exceeded when a fallback could not be reserved,
+    // else the last attempt's code (e.g. content_policy, which never falls back).
+    const routeError = (selectRouteError.get(requestId) as { error_code: string | null } | undefined)?.error_code ?? null;
+    const lastCode = [...attempts].reverse().find((a) => a.error_code)?.error_code ?? null;
+    const requestError = status === 'failed' ? (routeError ?? lastCode) : null;
     const view = [];
     for (const attempt of attempts) {
       const assets = [];
@@ -950,7 +1105,8 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
         id: request.id,
         kind: request.kind,
         mode: request.mode,
-        status: deriveStatus(attempts),
+        status,
+        ...(requestError ? { error: { code: requestError } } : {}),
         created_at: request.created_at,
         reserved_usd: request.reserved_usd,
         settled_usd: request.settled_usd,
@@ -975,6 +1131,9 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     `DELETE FROM media_assets WHERE attempt_id IN (SELECT a.id FROM media_attempts a JOIN media_requests r ON r.id = a.request_id WHERE r.created_at <= ?1)`,
     `DELETE FROM media_assets WHERE attempt_id IS NULL AND created_at <= ?1`,
     `DELETE FROM media_request_payloads WHERE request_id IN (SELECT id FROM media_requests WHERE created_at <= ?1)`,
+    `DELETE FROM media_attempt_fallbacks WHERE request_id IN (SELECT id FROM media_requests WHERE created_at <= ?1)`,
+    `DELETE FROM media_attempt_params WHERE attempt_id IN (SELECT a.id FROM media_attempts a JOIN media_requests r ON r.id = a.request_id WHERE r.created_at <= ?1)`,
+    `DELETE FROM media_request_routes WHERE request_id IN (SELECT id FROM media_requests WHERE created_at <= ?1)`,
     `DELETE FROM media_attempts WHERE request_id IN (SELECT id FROM media_requests WHERE created_at <= ?1)
        AND status IN ('completed', 'failed', 'cancelled', 'expired')`,
     `DELETE FROM media_requests WHERE created_at <= ?1 AND NOT EXISTS (SELECT 1 FROM media_attempts a WHERE a.request_id = media_requests.id)`,
@@ -1000,7 +1159,15 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
         let attempt: AttemptRow | null = row;
         const age = at.getTime() - ms(attempt.created_at);
         if (age >= ttl) {
-          settle(attempt, 'failed', 'timeout', costIfClosedNow(attempt));
+          await loadFallbackParams(attempt.request_id, 'timeout');
+          try {
+            // A report may have landed while the payload was opened: close the row as it is now (no await
+            // between this read and the settle), and never a row that is already terminal.
+            const latest = selectAttempt.get(attempt.id) as unknown as AttemptRow;
+            if (!TERMINAL.has(latest.status)) settle(latest, 'failed', 'timeout', costIfClosedNow(latest));
+          } finally {
+            fallbackParams.delete(attempt.request_id);
+          }
           continue;
         }
         if (attempt.dispatch_state === 'pending' && attempt.status === 'queued') {
@@ -1027,6 +1194,7 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       }
       reclaimSlots.run(iso(at));
       if (due.length && admissionOn) await dispatch(due);
+      await flushFallbacks();
       purgePayloads.run(iso(at), iso(at.getTime() - PAYLOAD_KEEP_AFTER_DONE_MS));
       freeIdempotency.run(iso(at.getTime() - IDEMPOTENCY_WINDOW_MS));
       pruneCalls.run(iso(at.getTime() - 60_000));

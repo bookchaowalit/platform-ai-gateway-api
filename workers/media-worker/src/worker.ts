@@ -13,6 +13,7 @@
 
 import { constantTimeEqual, isQueueMessageShape, verifyQueueMessage, type SignedQueueMessage } from '../../../api/media/crypto.js';
 import { createOpenAiImagesAdapter } from './openai.js';
+import { createWorkersAiImagesAdapter, type AiBindingLike } from './workers-ai.js';
 
 export interface QueueLike {
   send(body: unknown, options?: { delaySeconds?: number }): Promise<void>;
@@ -37,6 +38,8 @@ export interface WorkerEnv {
   MEDIA_ENQUEUE_TOKEN: string;
   MEDIA_QUEUE_KEY: string;
   OPENAI_API_KEY?: string;
+  /** Workers AI binding (`[ai] binding = "AI"`), for the workers-ai-images adapter; no key. */
+  AI?: AiBindingLike;
 }
 
 export interface MessageLike<T> {
@@ -51,7 +54,21 @@ export interface MessageBatchLike<T> {
   messages: Array<MessageLike<T>>;
 }
 
-export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'invalid_input' | 'invalid_response';
+/**
+ * provider_error is the only retryable code (429, 5xx, network, timeout): the gateway may move a
+ * `single` request to the next model. provider_rejected (auth, permission, not found and other final
+ * 4xx) and the rest are final.
+ */
+export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response' | 'timeout';
+
+/**
+ * Codes a gateway older than the fallback release does not know, with a legacy code it does. Deploy
+ * order is gateway first, then worker; if the worker still meets an older gateway, a refused report is
+ * sent once more with the legacy code so the paid outcome is never lost. The legacy codes are final
+ * (never `provider_error`), so a re-report can never trigger a fallback (no policy shopping) even on a
+ * new gateway: provider_rejected -> invalid_input (not charged), storage_error -> invalid_response (charged).
+ */
+const LEGACY_ERROR_CODES: Record<string, string> = { provider_rejected: 'invalid_input', storage_error: 'invalid_response' };
 
 export class AdapterError extends Error {
   /** false when the provider refused the job (nothing generated or billed); undefined when unknown. */
@@ -71,10 +88,16 @@ export interface AdapterJob {
   payload: { prompt: string; negative_prompt?: string; format?: string; n?: number; seconds?: number; params?: Record<string, unknown> };
 }
 
+export interface AdapterOutput {
+  bytes: Uint8Array;
+  /** The format the adapter found; it must equal the requested one (routing only picks models that can return it). */
+  format?: 'png' | 'jpeg' | 'webp';
+}
+
 export interface MediaAdapter {
   /** True when a re-submit with the same idempotency key cannot create a second paid job. */
   supportsIdempotency: boolean;
-  submit(job: AdapterJob): Promise<{ kind: 'sync'; outputs: Array<{ bytes: Uint8Array }> }>;
+  submit(job: AdapterJob): Promise<{ kind: 'sync'; outputs: AdapterOutput[] }>;
 }
 
 export interface QueueDeps {
@@ -199,6 +222,7 @@ async function sha256(bytes: Uint8Array): Promise<string> {
 function defaultAdapters(env: WorkerEnv, fetchImpl: typeof fetch): Record<string, MediaAdapter> {
   const adapters: Record<string, MediaAdapter> = {};
   if (env.OPENAI_API_KEY) adapters['openai-images'] = createOpenAiImagesAdapter({ apiKey: env.OPENAI_API_KEY, fetchImpl });
+  if (env.AI) adapters['workers-ai-images'] = createWorkersAiImagesAdapter({ ai: env.AI });
   return adapters;
 }
 
@@ -250,6 +274,19 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     }
   };
 
+  const reportFailed = async (code: string, notCharged = false) => {
+    const body = { state: 'failed', error_code: code, ...(notCharged ? { provider_charged: false } : {}) };
+    const sent = await report(body);
+    const legacy = LEGACY_ERROR_CODES[code];
+    // A new gateway names an unknown code (detail); an older one answers a bare invalid_request with no detail.
+    if (legacy && sent.status === 400 && (sent.body.detail === 'unknown_error_code' || (sent.body.error === 'invalid_request' && sent.body.detail === undefined))) {
+      // Fixed text only: no prompt, no provider text.
+      console.warn(`media-worker: gateway refused error_code ${code}; re-reported as ${legacy}`);
+      return report({ ...body, error_code: legacy });
+    }
+    return sent;
+  };
+
   if (message.reason !== 'start') return 'ack'; // poll / webhook / cancel paths are P2
   const adapter = deps.adapters[attempt.adapter];
   if (!adapter || !granted.payload) {
@@ -280,7 +317,7 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
     call(message.attempt_id, 'heartbeat', { lease_id: granted.lease_id }).catch(() => undefined);
   }, HEARTBEAT_MS);
   try {
-    let outputs: Array<{ bytes: Uint8Array }>;
+    let outputs: AdapterOutput[];
     try {
       const result = await adapter.submit({
         provider_model: attempt.provider_model,
@@ -293,15 +330,17 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
       outputs = result.outputs;
     } catch (error) {
       const notCharged = error instanceof AdapterError && error.charged === false;
-      await report({ state: 'failed', error_code: error instanceof AdapterError ? error.code : 'provider_error', ...(notCharged ? { provider_charged: false } : {}) });
+      await reportFailed(error instanceof AdapterError ? error.code : 'provider_error', notCharged);
       return 'ack';
     }
 
+    // The original bytes are stored as returned, never converted: an output in another format than the
+    // one requested is a bad response, not a silent swap (§4.5).
     const format = String(granted.payload.format ?? 'png');
     const expected = attempt.kind === 'image' ? Number(granted.payload.n ?? 1) : 1;
-    const check = MAGIC[format];
+    const check = Object.hasOwn(MAGIC, format) ? MAGIC[format] : undefined;
     if (attempt.kind !== 'image' || !check || outputs.length !== expected
-      || outputs.some((o) => !(o.bytes instanceof Uint8Array) || o.bytes.length > MAX_IMAGE_BYTES || !check(o.bytes))) {
+      || outputs.some((o) => !(o.bytes instanceof Uint8Array) || o.bytes.length > MAX_IMAGE_BYTES || (o.format !== undefined && o.format !== format) || !check(o.bytes))) {
       await report({ state: 'failed', error_code: 'invalid_response' });
       return 'ack';
     }
@@ -318,8 +357,9 @@ async function processMessage(message: SignedQueueMessage, env: WorkerEnv, deps:
         assets.push({ object_key: key, media_type: CONTENT_TYPE[format], bytes: bytes.length, sha256: await sha256(bytes) });
       }
     } catch {
-      // Storage failed after a paid generation: report it (the reservation settles), never re-run the call.
-      await report({ state: 'failed', error_code: 'provider_error' });
+      // Storage failed after a paid generation: report it (the reservation settles), never re-run the call,
+      // and never on another model either: storage_error is final.
+      await reportFailed('storage_error');
       return 'ack';
     }
     // Keep the result durable whenever the gateway did not take it (outage, or a lease that expired while

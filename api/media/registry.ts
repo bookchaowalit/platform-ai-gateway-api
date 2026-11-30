@@ -14,6 +14,8 @@ export const MEDIA_GENERATION_REGISTRY_SCHEMA = 'solo-empire.media-generation-ro
 
 export type MediaKind = 'image' | 'video';
 export type MediaMode = 'single' | 'compare';
+export type MediaOutputFormat = 'png' | 'jpeg' | 'webp';
+export const MEDIA_OUTPUT_FORMATS: ReadonlyArray<MediaOutputFormat> = ['png', 'jpeg', 'webp'];
 export type MediaPrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
 export type SkipReason =
   | 'capability'
@@ -27,6 +29,8 @@ export type SkipReason =
 /** Adapters the worker ships. `returns_urls` adapters must list the hosts their outputs come from. */
 export const KNOWN_MEDIA_ADAPTERS: Record<string, { returns_urls: boolean }> = {
   'openai-images': { returns_urls: false },
+  // Cloudflare Workers AI through the worker's AI binding: base64 output, no key, no URLs.
+  'workers-ai-images': { returns_urls: false },
   // Test adapters, used only by fixtures.
   'fake-sync': { returns_urls: false },
   'fake-url': { returns_urls: true },
@@ -74,6 +78,8 @@ export interface MediaModelEntry {
     references: number;
     text_in_image?: 'good' | 'fair' | 'poor';
     max_n?: number;
+    /** Output formats the provider can return for this model; absent = png, jpeg and webp. The worker never converts. */
+    formats?: MediaOutputFormat[];
   };
   param_map: {
     aspect: Record<string, Record<string, unknown>>;
@@ -127,6 +133,8 @@ export interface MediaRouteRequest {
   resolution?: string;
   n?: number;
   seconds?: number;
+  /** Requested output format (default png); a model that cannot return it is skipped as `capability`. */
+  format?: MediaOutputFormat;
   privacy_class: MediaPrivacyClass;
 }
 
@@ -214,8 +222,8 @@ function checkModel(id: string, model: unknown, providers: Record<string, unknow
   if (typeof model.provider_model !== 'string' || model.provider_model === '') problems.push(`model ${id}: provider_model is missing`);
   if (model.kind !== 'image' && model.kind !== 'video') problems.push(`model ${id}: kind is invalid`);
   if (typeof model.enabled !== 'boolean') problems.push(`model ${id}: enabled must be a boolean`);
-  // Setup-day guard: an enabled model must name a real provider model.
-  if (model.enabled === true && (model.provider_model === 'set-on-setup-day' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(String(model.provider_model)))) {
+  // Setup-day guard: an enabled model must name a real provider model (Workers AI ids start with @cf/).
+  if (model.enabled === true && (model.provider_model === 'set-on-setup-day' || !/^@?[A-Za-z0-9._:/-]{1,128}$/.test(String(model.provider_model)))) {
     problems.push(`model ${id}: provider_model is not set for an enabled model`);
   }
 
@@ -224,7 +232,9 @@ function checkModel(id: string, model: unknown, providers: Record<string, unknow
     || (caps.seconds !== undefined && !isNumberArray(caps.seconds)) || typeof caps.references !== 'number'
     || (caps.max_n !== undefined && !Number.isInteger(caps.max_n))
     || (caps.audio !== undefined && typeof caps.audio !== 'boolean')
-    || (caps.text_in_image !== undefined && !TEXT_RANKS.has(caps.text_in_image as string))) {
+    || (caps.text_in_image !== undefined && !TEXT_RANKS.has(caps.text_in_image as string))
+    || (caps.formats !== undefined && (!isStringArray(caps.formats) || caps.formats.length === 0
+      || !caps.formats.every((f) => (MEDIA_OUTPUT_FORMATS as readonly string[]).includes(f))))) {
     problems.push(`model ${id}: capabilities is malformed`);
     return;
   }
@@ -349,6 +359,7 @@ function capabilityFits(model: MediaModelEntry, request: MediaRouteRequest, reso
   if (model.kind !== request.kind) return false;
   if (!caps.aspects.includes(request.aspect) || !caps.resolutions.includes(resolution)) return false;
   if (request.kind === 'image' && (request.n ?? 1) > (caps.max_n ?? 1)) return false;
+  if (request.kind === 'image' && !(caps.formats ?? MEDIA_OUTPUT_FORMATS).includes(request.format ?? 'png')) return false;
   if (request.kind === 'video' && !(caps.seconds ?? []).includes(request.seconds ?? -1)) return false;
   const needText = profile?.requires?.text_in_image;
   if (needText && RANK[caps.text_in_image ?? 'poor'] < RANK[needText]) return false;

@@ -32,6 +32,11 @@ dead_letter_queue = "ai-media-dlq"
 binding = "MEDIA_BUCKET"
 bucket_name = "ai-media"
 
+# Workers AI binding for the workers-ai-images adapter (SPEC-003 second image provider). No API key:
+# calls are billed to this Worker's Cloudflare account (Workers AI pricing, 10,000 free neurons a day).
+[ai]
+binding = "AI"
+
 [vars]
 GATEWAY_URL = "https://api.bookchaowalit.com"
 

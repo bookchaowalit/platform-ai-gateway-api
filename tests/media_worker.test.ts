@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { queueMessageSignature, type SignedQueueMessage } from '../api/media/crypto.js';
 import { createOpenAiImagesAdapter } from '../workers/media-worker/src/openai.js';
+import { createWorkersAiImagesAdapter } from '../workers/media-worker/src/workers-ai.js';
 import { AdapterError, handleFetch, handleQueue, type MediaAdapter, type WorkerEnv } from '../workers/media-worker/src/worker.js';
 
 const QUEUE_KEY = 'MARKER_queue_key_for_worker_tests_32b';
@@ -260,9 +261,12 @@ test('SPEC-003 OpenAI images adapter maps errors to fixed codes and never echoes
     [400, { error: { code: 'moderation_blocked', message: 'blocked MARKER_provider_text' } }, 'content_policy'],
     [400, { error: { code: 'content_policy_violation', message: 'x' } }, 'content_policy'],
     [400, { error: { code: 'invalid_value', message: 'size' } }, 'invalid_input'],
-    [401, { error: { message: 'bad key MARKER_openai_key' } }, 'provider_error'],
+    [401, { error: { message: 'bad key MARKER_openai_key' } }, 'provider_rejected'],
+    [403, { error: { message: 'no access MARKER_provider_text' } }, 'provider_rejected'],
+    [404, { error: { message: 'no such model' } }, 'provider_rejected'],
     [429, { error: { message: 'slow down' } }, 'provider_error'],
     [500, 'oops', 'provider_error'],
+    [503, 'busy', 'provider_error'],
     [200, { data: [] }, 'invalid_response'],
     [200, { data: [{ url: 'https://elsewhere' }] }, 'invalid_response'],
   ];
@@ -368,7 +372,7 @@ test('DoD B2 an R2 put failure reports failed instead of retrying the paid call'
   const b = batch([await signedMessage()]);
   await handleQueue(b.value, e, { fetch: gw.fetchImpl, adapters: { fake: fakeAdapter(async () => [PNG]) } });
   const reports = gw.calls.filter((c) => c.path.endsWith('/report')).map((c) => c.body);
-  assert.deepEqual(reports.map((r) => [r.state, r.error_code]), [['submit_started', undefined], ['failed', 'provider_error']]);
+  assert.deepEqual(reports.map((r) => [r.state, r.error_code]), [['submit_started', undefined], ['failed', 'storage_error']]);
   assert.deepEqual(b.retried, []);
 });
 
@@ -494,4 +498,162 @@ test('Codex: when the attempt was already closed (terminal), a pending report is
   assert.equal(reports[0].report_seq, 3);
   assert.equal(reports[0].state, 'completed');
   assert.ok(!objects.has('pending-reports/att_1.json'));
+});
+
+// ---------------------------------------------------------------- Workers AI adapter (second image provider)
+
+const JPEG = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+const aiJob = (extra: Record<string, unknown> = {}) => ({
+  provider_model: '@cf/black-forest-labs/flux-1-schnell', mapped_params: { steps: 4 }, kind: 'image' as const, units: 1, idempotency_key: 'att_1',
+  payload: { prompt: 'a red square', negative_prompt: 'blur', format: 'png', n: 1, params: { seed: 3 } }, ...extra,
+});
+
+test('SPEC-003 Workers AI adapter sends only prompt and steps and decodes the base64 image with its real format', async () => {
+  const calls: Array<{ model: string; inputs: Record<string, unknown> }> = [];
+  const adapter = createWorkersAiImagesAdapter({ ai: { run: async (model, inputs) => { calls.push({ model, inputs }); return { image: Buffer.from(JPEG).toString('base64') }; } } });
+  assert.equal(adapter.supportsIdempotency, false);
+  const result = await adapter.submit(aiJob());
+  assert.deepEqual(calls, [{ model: '@cf/black-forest-labs/flux-1-schnell', inputs: { prompt: 'a red square', steps: 4 } }]);
+  assert.deepEqual([...result.outputs[0].bytes], [...JPEG]);
+  assert.equal(result.outputs[0].format, 'jpeg');
+  // A data: URL prefix (as in Cloudflare's examples) is accepted too.
+  const prefixed = createWorkersAiImagesAdapter({ ai: { run: async () => ({ image: `data:image/png;charset=utf-8;base64,${Buffer.from(PNG).toString('base64')}` }) } });
+  assert.equal((await prefixed.submit(aiJob())).outputs[0].format, 'png');
+});
+
+test('SPEC-003 Workers AI adapter maps refusals, unknown failures and bad output to fixed codes, never provider text', async () => {
+  const thrown = (message: string, status?: number) => Object.assign(new Error(message), status ? { status } : {});
+  const cases: Array<[() => Promise<unknown>, string, false | undefined]> = [
+    [async () => { throw thrown('3030: NSFW content detected MARKER_provider_text'); }, 'content_policy', false],
+    [async () => { throw thrown('5006: Invalid input: must NOT have additional properties MARKER_provider_text'); }, 'invalid_input', false],
+    [async () => { throw thrown('3036: you have used up your daily free allocation of 10,000 neurons MARKER'); }, 'provider_error', false],
+    [async () => { throw thrown('rejected MARKER', 429); }, 'provider_error', false],
+    [async () => { throw thrown('InferenceUpstreamError: internal MARKER_provider_text'); }, 'provider_error', undefined],
+    [async () => { throw thrown('gateway error MARKER', 502); }, 'provider_error', undefined],
+    [async () => { throw thrown('10000: Authentication error MARKER', 401); }, 'provider_rejected', false],
+    [async () => { throw thrown('Forbidden MARKER'); }, 'provider_rejected', false],
+    [async () => ({}), 'invalid_response', undefined],
+    [async () => ({ image: '' }), 'invalid_response', undefined],
+    [async () => ({ image: '%%%not-base64%%%' }), 'invalid_response', undefined],
+    [async () => ({ image: Buffer.from('plain text, not an image').toString('base64') }), 'invalid_response', undefined],
+  ];
+  for (const [run, code, charged] of cases) {
+    const adapter = createWorkersAiImagesAdapter({ ai: { run } });
+    await assert.rejects(adapter.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === code
+      && error.charged === charged && !/MARKER|NSFW|neurons/.test(error.message), `${code} ${String(run)}`.slice(0, 120));
+  }
+});
+
+test('SPEC-003 Workers AI adapter refuses unsupported jobs before calling the model, and times out as unknown', async () => {
+  let called = 0;
+  const adapter = createWorkersAiImagesAdapter({ ai: { run: async () => { called += 1; return { image: Buffer.from(JPEG).toString('base64') }; } } });
+  for (const job of [aiJob({ kind: 'video' }), aiJob({ payload: { prompt: 'p', n: 2 } }), aiJob({ mapped_params: { steps: 9 } }), aiJob({ payload: { prompt: 'x'.repeat(2049) } })]) {
+    await assert.rejects(adapter.submit(job as never), (error: unknown) => error instanceof AdapterError && error.code === 'invalid_input' && error.charged === false);
+  }
+  assert.equal(called, 0);
+  const slow = createWorkersAiImagesAdapter({ ai: { run: () => new Promise(() => undefined) }, timeoutMs: 5 });
+  await assert.rejects(slow.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'timeout' && error.charged === undefined);
+});
+
+test('SPEC-003 worker registers workers-ai-images from the AI binding and stores its JPEG with the real content type', async () => {
+  const runs: string[] = [];
+  const { env: e, objects } = env({ OPENAI_API_KEY: undefined, AI: { run: async (model) => { runs.push(model); return { image: Buffer.from(JPEG).toString('base64') }; } } });
+  const lease = leaseBody();
+  lease.payload.format = 'jpeg';
+  lease.attempt.adapter = 'workers-ai-images';
+  lease.attempt.provider_model = '@cf/black-forest-labs/flux-1-schnell';
+  lease.attempt.mapped_params = { steps: 4 } as never;
+  const gw = gateway((path) => (path.endsWith('/lease') ? { status: 200, body: lease } : { status: 200, body: { ok: true } }));
+  const b = batch([await signedMessage()]);
+  await handleQueue(b.value, e, { fetch: gw.fetchImpl });
+  assert.deepEqual(b.acked, [0]);
+  assert.deepEqual(runs, ['@cf/black-forest-labs/flux-1-schnell']);
+  const [[key, stored]] = [...objects.entries()];
+  assert.ok(key.endsWith('.jpg'));
+  assert.equal(stored.contentType, 'image/jpeg');
+  const completed = gw.calls.filter((c) => c.path.endsWith('/report')).at(-1)?.body;
+  assert.equal(completed.state, 'completed');
+  assert.equal(completed.assets[0].media_type, 'image/jpeg');
+});
+
+test('SPEC-003 §4.5 the worker never swaps formats: a JPEG for a png request is invalid_response, nothing stored', async () => {
+  const { env: e, objects } = env({ AI: { run: async () => ({ image: Buffer.from(JPEG).toString('base64') }) } });
+  const lease = leaseBody(); // payload.format png
+  lease.attempt.adapter = 'workers-ai-images';
+  const gw = gateway((path) => (path.endsWith('/lease') ? { status: 200, body: lease } : { status: 200, body: { ok: true } }));
+  await handleQueue(batch([await signedMessage()]).value, e, { fetch: gw.fetchImpl });
+  const reports = gw.calls.filter((c) => c.path.endsWith('/report')).map((c) => [c.body.state, c.body.error_code]);
+  assert.deepEqual(reports, [['submit_started', undefined], ['failed', 'invalid_response']]);
+  assert.equal(objects.size, 0);
+});
+
+test('Codex: a Workers AI 5xx is an unknown, charged provider_error even when its text looks like a refusal', async () => {
+  for (const message of ['3040: out of capacity MARKER', 'Forbidden upstream MARKER', 'internal error']) {
+    const adapter = createWorkersAiImagesAdapter({ ai: { run: async () => { throw Object.assign(new Error(message), { status: 503 }); } } });
+    await assert.rejects(adapter.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'provider_error' && error.charged === undefined, message);
+  }
+});
+
+test('Codex: OpenAI timeouts (request or 200 body) are `timeout`, unknown outcome; malformed 200 JSON stays invalid_response', async () => {
+  const job = { provider_model: 'm', mapped_params: {}, kind: 'image' as const, units: 1, payload: { prompt: 'p', format: 'png', n: 1, params: {} }, idempotency_key: 'a' };
+  const timeoutError = () => Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
+  const bodyTimesOut = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => ({ ok: true, status: 200, json: async () => { throw timeoutError(); } }) as unknown as Response) as typeof fetch });
+  await assert.rejects(bodyTimesOut.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'timeout' && error.charged === undefined);
+  const requestTimesOut = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => { throw timeoutError(); }) as typeof fetch });
+  await assert.rejects(requestTimesOut.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'timeout' && error.charged === undefined);
+  const malformed = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => new Response('{not json', { status: 200 })) as typeof fetch });
+  await assert.rejects(malformed.submit(job), (error: unknown) => error instanceof AdapterError && error.code === 'invalid_response');
+});
+
+test('Codex: rollout safety: an older gateway refusing a new error code gets one final legacy re-report with the same charge flag', async () => {
+  const warn = mock.method(console, 'warn', () => undefined);
+  try {
+    for (const [code, makeAdapter, legacyCharged] of [
+      ['provider_rejected', () => ({ supportsIdempotency: false, submit: async () => { throw new AdapterError('provider_rejected', false); } }), false],
+      ['storage_error', () => fakeAdapter(async () => [PNG]), undefined],
+    ] as const) {
+      const bucket = code === 'storage_error' ? { MEDIA_BUCKET: { put: async () => { throw new Error('r2 down'); } } } : {};
+      const { env: e } = env(bucket);
+      // An older gateway: it knows only the legacy codes.
+      const gw = gateway((path, body) => {
+        if (path.endsWith('/lease')) return { status: 200, body: leaseBody() };
+        if (body.state === 'failed' && (body.error_code === 'provider_rejected' || body.error_code === 'storage_error')) return { status: 400, body: { error: 'invalid_request' } };
+        return { status: 200, body: { ok: true } };
+      });
+      const b = batch([await signedMessage()]);
+      await handleQueue(b.value, e, { fetch: gw.fetchImpl, adapters: { fake: makeAdapter() as MediaAdapter } });
+      const failed = gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').map((c) => c.body);
+      const legacy = code === 'provider_rejected' ? 'invalid_input' : 'invalid_response';
+      assert.deepEqual(failed.map((r) => [r.error_code, r.provider_charged]), [[code, legacyCharged], [legacy, legacyCharged]], code);
+      assert.ok(failed[1].report_seq > failed[0].report_seq);
+      assert.deepEqual(b.acked, [0]);
+    }
+    assert.ok(warn.mock.calls.every((call) => !/MARKER|a red square/.test(String(call.arguments[0]))));
+    assert.equal(warn.mock.calls.length, 2);
+    // A current gateway takes the new code the first time: no second report.
+    const { env: e } = env();
+    const gw = gateway((path) => (path.endsWith('/lease') ? { status: 200, body: leaseBody() } : { status: 200, body: { ok: true } }));
+    await handleQueue(batch([await signedMessage()]).value, e, { fetch: gw.fetchImpl, adapters: { fake: { supportsIdempotency: false, submit: async () => { throw new AdapterError('provider_rejected', false); } } } });
+    assert.equal(gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').length, 1);
+  } finally {
+    warn.mock.restore();
+  }
+});
+
+test('Codex: a 400 with another detail is not re-reported (no legacy retry on a new gateway)', async () => {
+  const { env: e } = env();
+  const gw = gateway((path, body) => {
+    if (path.endsWith('/lease')) return { status: 200, body: leaseBody() };
+    if (body.state === 'failed') return { status: 400, body: { error: 'invalid_request', detail: 'something_else' } };
+    return { status: 200, body: { ok: true } };
+  });
+  await handleQueue(batch([await signedMessage()]).value, e, { fetch: gw.fetchImpl, adapters: { fake: { supportsIdempotency: false, submit: async () => { throw new AdapterError('provider_rejected', false); } } } });
+  assert.equal(gw.calls.filter((c) => c.path.endsWith('/report') && c.body.state === 'failed').length, 1);
+});
+
+test('Codex: a Workers AI NSFW refusal (3030) is content_policy, not charged', async () => {
+  for (const message of ['3030: Input prompt contains NSFW content.', 'AiError: 3030']) {
+    const adapter = createWorkersAiImagesAdapter({ ai: { run: async () => { throw Object.assign(new Error(message), { status: 400 }); } } });
+    await assert.rejects(adapter.submit(aiJob()), (error: unknown) => error instanceof AdapterError && error.code === 'content_policy' && error.charged === false, message);
+  }
 });

@@ -20,7 +20,7 @@ function withStore<T>(fn: (path: string) => T): T {
 }
 
 test('SPEC-003 §4.4 migrations run in order and include the media migration', () => {
-  assert.deepEqual(MIGRATION_FILES, ['025_ai_run_telemetry.sql', '026_media_generation.sql']);
+  assert.deepEqual(MIGRATION_FILES, ['025_ai_run_telemetry.sql', '026_media_generation.sql', '027_media_fallback.sql']);
   const sql = loadTelemetryMigration({});
   assert.ok(sql.indexOf('ai_run_telemetry') < sql.indexOf('media_requests'));
   assert.doesNotMatch(sql, /ALTER\s+TABLE/i, 'no ALTER TABLE: migrations re-run on every start');
@@ -108,6 +108,7 @@ test('SPEC-003 §4.4 AI_GATEWAY_MIGRATION_PATH names the telemetry file actually
     const source = new URL('../database/migrations/', import.meta.url);
     copyFileSync(new URL('025_ai_run_telemetry.sql', source), join(dir, '025_ai_run_telemetry.sql'));
     copyFileSync(new URL('026_media_generation.sql', source), join(dir, '026_media_generation.sql'));
+    copyFileSync(new URL('027_media_fallback.sql', source), join(dir, '027_media_fallback.sql'));
     mkdirSync(join(dir, 'custom'), { recursive: true });
     writeFileSync(join(dir, 'telemetry-custom.sql'), '-- custom telemetry marker\n' + readFileSync(join(dir, '025_ai_run_telemetry.sql'), 'utf8'));
     const sql = loadTelemetryMigration({ AI_GATEWAY_MIGRATION_PATH: join(dir, 'telemetry-custom.sql') });
