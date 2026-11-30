@@ -924,12 +924,14 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     // expired, growing report_seq); decideReport re-checks all of it inside the transaction.
     const leaseOk = first.lease_id !== null && constantTimeEqual(first.lease_id, leaseId) && !leaseExpired(first, at) && (seq as number) > first.report_seq;
     if (state === 'failed' && leaseOk && !TERMINAL.has(first.status)) await loadFallbackParams(first.request_id, raw.error_code);
+    // Opening the payload is async: judge the lease (expiry included) at the time of the decision.
+    const decidedAt = now();
 
     db.exec('BEGIN IMMEDIATE');
     let result: MediaResult;
     let refreshId: string | undefined;
     try {
-      result = decideReport(attemptId, raw, leaseId, seq as number, state, prefix, at);
+      result = decideReport(attemptId, raw, leaseId, seq as number, state, prefix, decidedAt);
       refreshId = first.request_id;
       db.exec('COMMIT');
     } catch (caught) {
