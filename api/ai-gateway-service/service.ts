@@ -372,8 +372,16 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
           return sendError(res, admission.status, admission.message, admission.code);
         }
       }
-      // A probe spends real money on purpose, so it always needs a configured budget.
-      if ((requireBudget || probe) && getAiBudgetStatus(store.db, env).decision === 'unconfigured') {
+      // A probe spends real money on purpose, so it always needs a readable, configured budget.
+      let budgetDecision: string;
+      try {
+        budgetDecision = getAiBudgetStatus(store.db, env).decision;
+      } catch (error) {
+        captureError(error);
+        logRun({ subject, http_status: 503, code: 'budget_unavailable', request_ms: elapsed() });
+        return sendError(res, 503, 'AI monthly budget guard is unavailable', 'budget_unavailable');
+      }
+      if ((requireBudget || probe) && budgetDecision === 'unconfigured') {
         logRun({ subject, http_status: 503, code: 'budget_not_configured', request_ms: elapsed() });
         return sendError(res, 503, 'AI monthly budget is not configured', 'budget_not_configured');
       }
