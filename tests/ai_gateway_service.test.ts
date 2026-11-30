@@ -866,3 +866,22 @@ test('fallback probe uses a profile that has a fallback model and stays inside t
     await close(upstream.server);
   }
 });
+
+test('fallback probe needs a configured budget even when generation waives it', async () => {
+  const upstream = await startUpstream((body, res) => json(res, 200, okCompletion(body.model)));
+  try {
+    const gateway = await startGateway(gatewayEnv(upstream.url, {
+      AI_GATEWAY_MONTHLY_BUDGET_USD: undefined, AI_GATEWAY_REQUIRE_BUDGET: 'false', AI_GATEWAY_FALLBACK_MODEL: 'backup-model',
+    }));
+    try {
+      const response = await fetch(`${gateway.url}/api/ai/fallback-probe`, { method: 'POST', headers: { Authorization: `Bearer ${PROBE_TOKEN}` } });
+      assert.equal(response.status, 503);
+      assert.equal((await response.json().then(asAny)).code, 'budget_not_configured');
+      assert.equal(upstream.calls.length, 0);
+    } finally {
+      await gateway.stop();
+    }
+  } finally {
+    await close(upstream.server);
+  }
+});

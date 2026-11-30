@@ -113,7 +113,8 @@ def alert_text(status: dict, now: dt.datetime, slot_minute: int = 12) -> str | N
     head = f"🚨 AI gateway: ผู้ให้บริการหลักล้ม และ{target}ก็ตอบไม่ได้บางครั้ง" if failed else f"⚠️ AI gateway ใช้{target}"
     lines = [
         head,
-        f"ตั้งแต่ {start:%H:%M} UTC: {count} ครั้ง (ตัวสำรองล้ม {failed}) · 24 ชม.: {int(activity.get('last_24h') or 0)} ครั้ง",
+        f"ตั้งแต่ {start:%H:%M} UTC: {count} ครั้ง (ตัวสำรองล้ม {failed}{'+' if count.endswith('+') else ''})"
+        f" · 24 ชม.: {int(activity.get('last_24h') or 0)} ครั้ง",
         f"สาเหตุล่าสุด: {REASONS.get(reason, reason)}",
         f"ล่าสุด (UTC): {events[-1].get('at')}",
         ("คำขอที่ตัวสำรองล้มไม่ได้คำตอบ" if failed else "คำขอที่ fallback ได้ยังได้คำตอบ")

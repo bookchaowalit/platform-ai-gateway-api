@@ -105,6 +105,7 @@ class AlertText(unittest.TestCase):
         text = fw.alert_text(status_with(*events, last_24h=80), NOW) or ""
         self.assertIn("🚨", text)
         self.assertIn("51+ ครั้ง", text)
+        self.assertIn("ตัวสำรองล้ม 1+", text)
 
     def test_a_cut_list_with_a_failed_run_inside_the_newest_50_is_a_lower_bound(self):
         events = [("2026-11-29 14:%02d:00" % (i % 12), "network_error", False) for i in range(49)]
