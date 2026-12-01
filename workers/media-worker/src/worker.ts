@@ -140,16 +140,16 @@ function bearer(request: Request): string {
 export async function handleFetch(request: Request, env: WorkerEnv): Promise<Response> {
   const { pathname } = new URL(request.url);
   if (pathname === '/healthz' && request.method === 'GET') {
-    // Fail closed: an unreadable backlog is not reported as healthy.
-    let backlog: number;
     try {
-      if (!env.MEDIA_DLQ?.metrics) throw new Error('no dlq metrics');
-      backlog = Number((await env.MEDIA_DLQ.metrics()).backlogCount);
-      if (!Number.isFinite(backlog)) throw new Error('bad backlog');
+      const backlog = (await env.MEDIA_DLQ?.metrics?.())?.backlogCount;
+      if (typeof backlog === 'number' && Number.isSafeInteger(backlog) && backlog >= 0) {
+        const ok = backlog === 0;
+        return json({ ok, dlq_backlog: backlog }, ok ? 200 : 503);
+      }
     } catch {
-      return json({ ok: false, dlq_backlog: null, reason: 'dlq_check_unavailable' }, 503);
+      // Report the read failure without exposing details from the binding.
     }
-    return json({ ok: backlog === 0, dlq_backlog: backlog }, backlog > 0 ? 503 : 200);
+    return json({ ok: false, dlq_backlog: null, reason: 'dlq_check_unavailable' }, 503);
   }
   if (pathname === '/enqueue' && request.method === 'POST') {
     const token = bearer(request);
