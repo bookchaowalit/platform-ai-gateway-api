@@ -152,7 +152,7 @@ test('AC-11 cancels an oversized provider body before reading the rest and keeps
   const settlements: Array<number | null> = [];
 
   await assert.rejects(
-    () => generateAi(request, configuredEnv({
+    () => generateAi({ ...request, max_output_tokens: 64 }, configuredEnv({
       AI_GATEWAY_FALLBACK_MODEL: 'configured-backup',
       AI_GATEWAY_ERROR_COST_POLICY: 'bounded',
     }), {
@@ -192,6 +192,31 @@ test('AC-11 retains split UTF-8 and JSON escapes in an allowed provider body', a
   const { response } = await generateAi(request, configuredEnv());
   assert.equal(response.content, text);
   assert.equal(response.usage.total_tokens, 7);
+});
+
+test('AC-11 keeps the provider deadline active while the response body stalls', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let waitingForBody = () => {};
+  const bodyRead = new Promise<void>((resolve) => { waitingForBody = resolve; });
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, init: RequestInit) => {
+    const signal = init.signal!;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.from('{"choices":['));
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      },
+      pull() { waitingForBody(); },
+    }, { highWaterMark: 0 });
+    return new Response(stream);
+  });
+  const result = generateAi(request, configuredEnv({ AI_GATEWAY_TIMEOUT_MS: '1000' }));
+  const rejected = assert.rejects(result,
+    (error: unknown) => error instanceof AiGatewayError && error.status === 504
+      && error.telemetry?.metadata.error_class === 'timeout');
+
+  await bodyRead;
+  t.mock.timers.tick(1_000);
+  await rejected;
 });
 
 test('gateway maps provider timeout and rate limit to bounded error classes', async () => {
