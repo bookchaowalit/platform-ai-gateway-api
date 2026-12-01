@@ -27,9 +27,11 @@ jobs:
       require-tests: true
       # No coverage gate: node:test under tsx writes no coverage/coverage-summary.json (needs
       # vitest/jest or a custom reporter; follow-up).
-      # The build installs api/ai-gateway-service from its own lockfile and bundles it with esbuild,
-      # the same steps as the Dockerfile.
-      build-command: npm run build
+      # Build the Railway service from its lockfile and bundle the Cloudflare Worker locally.
+      build-command: >-
+        npm run build &&
+        npm --prefix workers/media-worker ci --no-audit --no-fund &&
+        WRANGLER_SEND_METRICS=false npm --prefix workers/media-worker run build
 
   security:
     uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@493a7f5c322219e61245cf17f1fa34de2c35a22b # v1.6.6
