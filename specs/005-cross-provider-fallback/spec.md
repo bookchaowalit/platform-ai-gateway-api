@@ -30,7 +30,7 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
 |---|---|
 | `AI_GATEWAY_FALLBACK_BASE_URL`, `AI_GATEWAY_FALLBACK_API_KEY`, `AI_GATEWAY_FALLBACK_PROVIDER_NAME` | More than one fallback, or provider health scoring |
 | Per-fallback `AI_GATEWAY_FALLBACK_TOKEN_PARAM`, `AI_GATEWAY_FALLBACK_SEND_TEMPERATURE`, `AI_GATEWAY_FALLBACK_REASONING_EFFORT` | Non-OpenAI-compatible APIs (native Anthropic/Gemini) |
-| Retrying a primary 401/403 on the second provider | Media generation (SPEC-003) providers |
+| Retrying a primary 401 on the second provider | Media generation (SPEC-003) providers |
 | Startup refusal of an incomplete second provider; status fields | Subject-model calls (SPEC-004 AC-05 still: no fallback) |
 
 ## 3. Behaviour
@@ -68,6 +68,11 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
   that was never checked. A redirect counts as a network error (retryable).
 - **AC-08** `GET /api/ai/status` adds `fallback_provider: {configured, name, base_url_configured, api_key_configured}`
   and never shows the URL or key.
+- **AC-11** On either provider, the gateway buffers at most 256 KiB plus six times the decoded output limit
+  before parsing the response JSON. The allowance covers provider metadata and JSON escaping. If the bytes returned
+  by the response stream exceed the limit, the gateway cancels the stream and records a content-free
+  `invalid_response` (502). The attempt follows the existing policy for unmetered costs and does not trigger
+  a fallback. Text and tool arguments still have their existing decoded output limit.
 
 ## 4. Verification
 
