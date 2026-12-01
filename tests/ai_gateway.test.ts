@@ -152,6 +152,7 @@ test('AC-11 cancels an oversized provider body before reading the rest and keeps
   const settlements: Array<number | null> = [];
 
   await assert.rejects(
+    // Pin the request size so the third data chunk is the one beyond the body limit.
     () => generateAi({ ...request, max_output_tokens: 64 }, configuredEnv({
       AI_GATEWAY_FALLBACK_MODEL: 'configured-backup',
       AI_GATEWAY_ERROR_COST_POLICY: 'bounded',
@@ -194,7 +195,7 @@ test('AC-11 retains split UTF-8 and JSON escapes in an allowed provider body', a
   assert.equal(response.usage.total_tokens, 7);
 });
 
-test('AC-11 keeps the provider deadline active while the response body stalls', async (t) => {
+test('AC-11 keeps the provider deadline active while the response body stalls', { timeout: 5_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let waitingForBody = () => {};
   const bodyRead = new Promise<void>((resolve) => { waitingForBody = resolve; });
