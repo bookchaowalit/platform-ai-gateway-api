@@ -338,6 +338,27 @@ test('Codex: /healthz fails closed when the DLQ backlog cannot be read', async (
   assert.equal((await handleFetch(new Request('https://w/healthz'), noDlq)).status, 503);
 });
 
+test('/healthz rejects a failed DLQ read and malformed backlog counts', async (t) => {
+  const send = async () => undefined;
+  const count = (backlogCount: unknown) => ({ send, async metrics() { return { backlogCount: backlogCount as number }; } });
+  const cases = {
+    rejected: { send, async metrics() { throw new Error('upstream details'); } },
+    null: count(null),
+    string: count('0'),
+    negative: count(-1),
+    fractional: count(0.5),
+    infinite: count(Infinity),
+    unsafe: count(Number.MAX_SAFE_INTEGER + 1),
+  };
+  for (const [name, binding] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const result = await handleFetch(new Request('https://w/healthz'), env({ MEDIA_DLQ: binding }).env);
+      assert.equal(result.status, 503);
+      assert.deepEqual(await result.json(), { ok: false, dlq_backlog: null, reason: 'dlq_check_unavailable' });
+    });
+  }
+});
+
 test('Codex: the OpenAI adapter marks HTTP rejections as not charged and network failures as unknown', async () => {
   const rejected = createOpenAiImagesAdapter({ apiKey: 'k', fetchImpl: (async () => new Response('{"error":{"code":"rate_limit"}}', { status: 429 })) as typeof fetch });
   await assert.rejects(rejected.submit({ provider_model: 'm', mapped_params: {}, kind: 'image', units: 1, payload: { prompt: 'p', format: 'png', n: 1, params: {} }, idempotency_key: 'a' }),
