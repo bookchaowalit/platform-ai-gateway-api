@@ -99,9 +99,9 @@ export function openTelemetryStore(path: string, migrationSql: string, options: 
   }
   const db = new DatabaseSync(location);
   try {
+    db.exec('PRAGMA busy_timeout = 5000');
     // Validate the exact handle the server will serve from, before applying any schema changes.
     if (requireExisting) assertTelemetrySchema(db);
-    db.exec('PRAGMA busy_timeout = 5000');
     if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
     // Spend rows gate the monthly budget, so favor durability over latency.
     db.exec('PRAGMA synchronous = FULL');

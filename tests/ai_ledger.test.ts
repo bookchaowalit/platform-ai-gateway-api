@@ -110,7 +110,7 @@ test('SPEC-006 AC-02 an explicit init has owner-only permissions and refuses exi
 
 test('SPEC-006 AC-03 a live WAL backup restores the budget decision and media-job state', async (t) => {
   const dir = scratch(t);
-  const live = join(dir, 'live ?#%.sqlite');
+  const live = join(dir, 'live #%.sqlite');
   const backup = join(dir, 'backup.sqlite');
   const restored = join(dir, 'recovered.sqlite');
   const budget = { AI_GATEWAY_MONTHLY_BUDGET_USD: '1', LLM_LAB_LEDGER_PATH: join(dir, 'unused.json') };
