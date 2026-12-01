@@ -51,6 +51,10 @@ After a merge, check the deployment and health:
 curl -fsS https://api.bookchaowalit.com/healthz
 ```
 
+Production startup requires an initialized SQLite ledger at `AI_GATEWAY_DB_PATH`.
+Confirm the volume and its spend ledger before rollout. For a fresh installation
+or volume recovery, use the explicit [ledger operations](docs/diagrams/14-backup-dr.md#ledger-operations).
+
 ## MCP server (`ai-gateway-mcp`)
 
 `mcp/ai-gateway-mcp.ts` is the gateway's MCP server (stdio, `@modelcontextprotocol/sdk`). It is read-only: three tools
