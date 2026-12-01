@@ -92,6 +92,9 @@ second provider only with both `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and
 `AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` (set the second one only after checking that provider's retention
 and training settings). Provider calls never follow redirects. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
 
+An oversized provider response body is canceled before JSON parsing and returns HTTP 502 with
+`invalid_response` in telemetry. [SPEC-005 AC-11](specs/005-cross-provider-fallback/spec.md#3-behaviour) defines the byte limit and cost handling.
+
 ### Fallback watch
 
 `GET /api/ai/status` carries `fallback_activity`: content-free counts of runs that went to the

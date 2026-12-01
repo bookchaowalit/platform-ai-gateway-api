@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { AiBudgetError, type AiBudgetGuard } from './ai_budget.js';
 import type { AiAttemptAdmission, AiAttemptReservation } from './ai_shared_admission.js';
 import { InvalidAiRequest, messageText, parseJsonSchemaFormat, parseMessages, parseProviderToolCalls, parseTools, type GatewayToolCall } from './ai_tools.js';
+import { readBoundedResponseJson, ResponseBodyTooLarge } from './response_json.js';
 
 export const AI_GATEWAY_CONTRACT = 'solo-empire.ai-gateway.v1';
 export const AI_TELEMETRY_CONTRACT = 'solo-empire.ai-telemetry.v1';
@@ -880,6 +881,13 @@ function costFor(inputTokens: number, outputTokens: number, inputRate: number | 
 }
 
 async function callProvider(config: GatewayConfig, target: ProviderTarget, request: ValidatedRequest, model: string): Promise<AttemptSuccess | AttemptFailure> {
+  const maxResponseBytes = Math.min(
+    config.maxContextChars * 4,
+    Math.max(1_024, request.maxOutputTokens * 16),
+  );
+  // A byte of decoded content can occupy six bytes in escaped JSON. Leave room for the provider's metadata.
+  const maxBodyBytes = 256 * 1024 + maxResponseBytes * 6;
+  const invalid = (message: string): AttemptFailure => ({ kind: 'failure', model, status: 502, message, errorClass: 'invalid_response', httpRejected: false, retryable: false });
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
   const body: Record<string, unknown> = { model, messages: request.messages, stream: false };
@@ -933,8 +941,9 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
     }
 
     try {
-      payload = await providerResponse.json();
+      payload = await readBoundedResponseJson(providerResponse, maxBodyBytes);
     } catch (error) {
+      if (error instanceof ResponseBodyTooLarge) return invalid('AI provider response exceeded the body limit');
       const timedOut = error instanceof Error && error.name === 'AbortError';
       return timedOut
         ? { kind: 'failure', model, status: 504, message: 'AI provider timeout', errorClass: 'timeout', httpRejected: false, retryable: true }
@@ -944,7 +953,6 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
     clearTimeout(timeout);
   }
 
-  const invalid = (message: string): AttemptFailure => ({ kind: 'failure', model, status: 502, message, errorClass: 'invalid_response', httpRejected: false, retryable: false });
   const choice = payload?.choices?.[0];
   const rawContent = choice?.message?.content;
   let toolCalls: GatewayToolCall[] | null = null;
@@ -965,10 +973,6 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
   }
   // Provider implementations can ignore the output cap or return an unexpected
   // payload. Keep the response bounded before it crosses the API boundary.
-  const maxResponseBytes = Math.min(
-    config.maxContextChars * 4,
-    Math.max(1_024, request.maxOutputTokens * 16),
-  );
   // Tool-call names and arguments are model output too and share the same allowance.
   const responseBytes = (content === null ? 0 : Buffer.byteLength(content, 'utf8'))
     + (toolCalls ?? []).reduce((sum, call) => sum + Buffer.byteLength(call.name, 'utf8') + Buffer.byteLength(call.arguments, 'utf8'), 0);
