@@ -1,0 +1,4 @@
+# Synthetic prompt and tool-output markers in the historical SPEC-002 telemetry test.
+# Commit 10c332a renamed the markers in the current test.
+3868f6e87c46e2f3639e70c3e5774d6445dcc2a1:tests/ai_gateway_vision.test.ts:generic-api-key:115
+ff2160cf1a0efd2be356661c1624a10970545ec0:tests/ai_gateway_vision.test.ts:generic-api-key:115
