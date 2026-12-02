@@ -70,7 +70,7 @@ async function serve(env: NodeJS.ProcessEnv): Promise<void> {
 
 if (process.argv.length > 2) {
   try {
-    if (process.argv[2] !== 'ledger') throw new LedgerCommandError('Expected ledger init, backup, or restore');
+    if (process.argv[2] !== 'ledger') throw new LedgerCommandError('Expected a ledger command');
     const operation = runLedgerCommand(process.argv.slice(3), process.env);
     logLine({ event: 'ai_gateway.ledger_operation_completed', operation });
   } catch (error) {

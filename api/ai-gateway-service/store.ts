@@ -13,10 +13,13 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { AiTelemetryEvent } from '../ai_gateway.js';
+import { withImmediateTransaction } from '../sqlite_transaction.js';
 
 export const TELEMETRY_MIGRATION_FILE = '025_ai_run_telemetry.sql';
 /** Run in this order on every start; each file is idempotent (CREATE ... IF NOT EXISTS, no ALTER). SPEC-003 §4.4. */
-export const MIGRATION_FILES = [TELEMETRY_MIGRATION_FILE, '026_media_generation.sql', '027_media_fallback.sql'] as const;
+export const MIGRATION_FILES = [
+  TELEMETRY_MIGRATION_FILE, '026_media_generation.sql', '027_media_fallback.sql', '028_ai_text_reservations.sql',
+] as const;
 
 const REQUIRED_COLUMNS = [
   'run_id', 'route', 'prompt_version', 'provider', 'model', 'input_tokens', 'output_tokens',
@@ -49,7 +52,7 @@ const UPSERT_SQL = `
 export interface TelemetryStore {
   /** Database handle consumed by the shared budget guard. */
   readonly db: DatabaseSync;
-  record(event: AiTelemetryEvent): void;
+  record(event: AiTelemetryEvent, reservationId?: string): void;
   ping(): boolean;
   close(): void;
 }
@@ -86,6 +89,35 @@ export function assertTelemetrySchema(db: DatabaseSync): void {
   if (missing.length) throw new Error(`SQLite ledger is missing columns: ${missing.join(', ')}`);
 }
 
+/** Exchange one outstanding hold for a verified charge while preserving its original budget period. */
+export function reconcileTextReservation(db: DatabaseSync, id: string, actualCostUsd: number): boolean {
+  if (!Number.isFinite(actualCostUsd) || actualCostUsd < 0) throw new Error('Invalid reconciliation amount');
+  return withImmediateTransaction(db, () => {
+    const hold = db.prepare(`SELECT request_id, route, prompt_version, provider, model, subject,
+      workspace, telemetry_run_id, created_at FROM ai_text_reservations WHERE id = ?`).get(id);
+    if (!hold) return false;
+    if (typeof hold.telemetry_run_id === 'string') {
+      const updated = db.prepare(`UPDATE ai_run_telemetry
+        SET estimated_cost_usd = ?, metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.cost_source', ?)
+        WHERE run_id = ? AND estimated_cost_usd IS NULL`).run(actualCostUsd, 'operator_reconciliation', hold.telemetry_run_id);
+      if (updated.changes !== 1) throw new Error('Reservation telemetry could not be reconciled');
+    } else {
+      db.prepare(`INSERT INTO ai_run_telemetry
+        (run_id, route, prompt_version, provider, model, estimated_cost_usd, status, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'error', ?, ?)`).run(
+          `reconciled-${id}`, hold.route, hold.prompt_version, hold.provider, hold.model, actualCostUsd,
+          JSON.stringify({
+            cost_source: 'operator_reconciliation', request_id: hold.request_id, subject: hold.subject,
+            ...(hold.workspace === null ? {} : { workspace_id: hold.workspace }),
+          }),
+          hold.created_at,
+        );
+    }
+    db.prepare('DELETE FROM ai_text_reservations WHERE id = ?').run(id);
+    return true;
+  });
+}
+
 export function openTelemetryStore(path: string, migrationSql: string, options: { requireExisting?: boolean } = {}): TelemetryStore {
   const { requireExisting = false } = options;
   const location = requireExisting ? resolve(path) : path;
@@ -117,25 +149,35 @@ export function openTelemetryStore(path: string, migrationSql: string, options: 
   const upsert = db.prepare(UPSERT_SQL);
   const ping = db.prepare('SELECT 1 AS ok');
   let closed = false;
+  const writeTelemetry = (event: AiTelemetryEvent) => {
+    upsert.run(
+      event.run_id,
+      event.route,
+      event.prompt_version,
+      event.provider,
+      event.model,
+      event.input_tokens,
+      event.output_tokens,
+      event.total_tokens,
+      event.token_budget,
+      event.latency_ms,
+      event.estimated_cost_usd,
+      event.cache_hit ? 1 : 0,
+      event.status,
+      JSON.stringify(event.metadata),
+    );
+  };
   return {
     db,
-    record(event: AiTelemetryEvent): void {
-      upsert.run(
-        event.run_id,
-        event.route,
-        event.prompt_version,
-        event.provider,
-        event.model,
-        event.input_tokens,
-        event.output_tokens,
-        event.total_tokens,
-        event.token_budget,
-        event.latency_ms,
-        event.estimated_cost_usd,
-        event.cache_hit ? 1 : 0,
-        event.status,
-        JSON.stringify(event.metadata),
-      );
+    record(event: AiTelemetryEvent, reservationId?: string): void {
+      if (reservationId === undefined) return writeTelemetry(event);
+      withImmediateTransaction(db, () => {
+        writeTelemetry(event);
+        const result = event.estimated_cost_usd === null
+          ? db.prepare('UPDATE ai_text_reservations SET telemetry_run_id = ? WHERE id = ?').run(event.run_id, reservationId)
+          : db.prepare('DELETE FROM ai_text_reservations WHERE id = ?').run(reservationId);
+        if (result.changes !== 1) throw new Error('AI text reservation could not be matched to its telemetry');
+      });
     },
     ping(): boolean {
       if (closed) return false;
