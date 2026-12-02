@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { AiBudgetError, type AiBudgetGuard } from './ai_budget.js';
+import { AiBudgetError, type AiBudgetGuard, type AiDurableBudgetGuard } from './ai_budget.js';
 import type { AiAttemptAdmission, AiAttemptReservation } from './ai_shared_admission.js';
 import { InvalidAiRequest, messageText, parseJsonSchemaFormat, parseMessages, parseProviderToolCalls, parseTools, type GatewayToolCall } from './ai_tools.js';
 import { readBoundedResponseJson, ResponseBodyTooLarge } from './response_json.js';
@@ -155,8 +155,9 @@ export interface AiGenerateOptions {
   /** SPEC-004: scoped static-token subject for AI_GATEWAY_SUBJECT_MODELS_JSON; set by the service, never from the body. */
   modelSubject?: string;
   budgetGuard?: AiBudgetGuard;
+  durableBudgetGuard?: AiDurableBudgetGuard;
   attemptAdmission?: AiAttemptAdmission;
-  recordTelemetry?: (event: AiTelemetryEvent) => void;
+  recordTelemetry?: (event: AiTelemetryEvent, reservationId?: string) => void;
   /**
    * Fallback probe: skip the primary provider and send the request straight to the configured
    * fallback model, with the same budget, admission and telemetry as a real fallback. Set only by
@@ -1029,11 +1030,20 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
 
   const providerFor = (fallback: boolean) => fallback ? config.fallbackTarget.name : config.providerName;
 
+  let durableReservationId: string | undefined;
   const reserve = async (model: string, fallback: boolean): Promise<(() => void) | undefined> => {
     try {
+      if (options.durableBudgetGuard) {
+        durableReservationId = options.durableBudgetGuard.reserve(estimateFor(fallback), {
+          requestId: runId, route: request.route, promptVersion: request.prompt_version,
+          provider: providerFor(fallback), model,
+        });
+        return undefined;
+      }
       return options.budgetGuard ? await options.budgetGuard.reserve(estimateFor(fallback)) : undefined;
     } catch (error) {
       if (error instanceof AiBudgetError) {
+        if (options.durableBudgetGuard && error.reason === 'cost_signal_unavailable') throw error;
         throw new AiGatewayError(429, 'AI monthly budget guard denied the request', telemetryForError(runId, request, providerFor(fallback), model, roundedLatency(started), 'budget_exceeded', error.reason));
       }
       throw error;
@@ -1062,7 +1072,10 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
 
   let telemetryFailed = false;
   const record = (event: AiTelemetryEvent) => {
-    try { options.recordTelemetry?.(event); }
+    try {
+      options.recordTelemetry?.(event, durableReservationId);
+      durableReservationId = undefined;
+    }
     catch (error) { telemetryFailed = true; throw error; }
   };
 

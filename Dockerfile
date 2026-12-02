@@ -11,7 +11,7 @@ WORKDIR /build/api/ai-gateway-service
 COPY api/ai-gateway-service/package.json api/ai-gateway-service/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY api/ai_gateway.ts api/ai_tools.ts api/ai_budget.ts api/ai_rate_limit.ts api/auth.ts api/media_router.ts api/workspace_auth.ts api/identity_auth.ts api/ai_shared_admission.ts /build/api/
-COPY api/response_json.ts /build/api/
+COPY api/response_json.ts api/sqlite_transaction.ts /build/api/
 COPY api/media/crypto.ts api/media/http.ts api/media/jobs.ts api/media/r2.ts api/media/registry.ts /build/api/media/
 COPY platform/media-transcription-routing.json platform/media-generation-routing.json /build/platform/
 COPY api/ai-gateway-service/main.ts api/ai-gateway-service/service.ts api/ai-gateway-service/store.ts api/ai-gateway-service/sentry.ts api/ai-gateway-service/ledger.ts ./

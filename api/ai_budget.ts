@@ -1,6 +1,9 @@
 import { existsSync, readFileSync } from 'fs';
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { withImmediateTransaction } from './sqlite_transaction.js';
 
 /**
  * Process-local reservation guard for the Central AI Gateway.
@@ -43,6 +46,18 @@ export class AiBudgetError extends Error {
 
 export interface AiBudgetGuard {
   reserve(estimatedCostUsd: number | null): Promise<() => void>;
+}
+
+export interface AiBudgetAttempt {
+  requestId: string;
+  route: string;
+  promptVersion: string;
+  provider: string;
+  model: string;
+}
+
+export interface AiDurableBudgetGuard {
+  reserve(estimatedCostUsd: number | null, attempt: AiBudgetAttempt): string;
 }
 
 type SqliteDatabase = {
@@ -131,6 +146,21 @@ export function openMediaReservedUsd(db: SqliteDatabase, key?: string): number {
     // A store without the media migration has no media reservations.
     if (error instanceof Error && /no such table: media_attempts/.test(error.message)) return 0;
     throw new AiBudgetError('AI media reservation signal is unavailable', 'cost_signal_unavailable');
+  }
+}
+
+function openTextReservedUsd(db: SqliteDatabase, key?: string): number {
+  try {
+    const row = key === undefined
+      ? db.prepare('SELECT COALESCE(SUM(reserved_usd), 0) AS reserved FROM ai_text_reservations').get()
+      : db.prepare('SELECT COALESCE(SUM(reserved_usd), 0) AS reserved FROM ai_text_reservations WHERE subject_key = ?').get(key);
+    const amount = Number(row?.reserved || 0);
+    if (!Number.isFinite(amount) || amount < 0) throw new Error('Invalid text reservation');
+    return amount;
+  } catch (error) {
+    // Standalone callers may read the pre-migration ledger. The hosted store applies 028 before serving.
+    if (error instanceof Error && /no such table: ai_text_reservations/.test(error.message)) return 0;
+    throw new AiBudgetError('AI text reservation signal is unavailable', 'cost_signal_unavailable');
   }
 }
 
@@ -253,8 +283,10 @@ export function getAiBudgetStatus(db: SqliteDatabase, env: NodeJS.ProcessEnv = p
     };
   }
   let spend: { spent: number; unknown: number };
+  let storedTextReserved: number;
   try {
     spend = querySpend(db, bounds);
+    storedTextReserved = openTextReservedUsd(db);
   } catch (error) {
     return {
       contract: CONTRACT,
@@ -298,7 +330,7 @@ export function getAiBudgetStatus(db: SqliteDatabase, env: NodeJS.ProcessEnv = p
   const subscriptionCommitted = Number(settings.subscriptionMonthlyUsd.toFixed(8));
   const storageCommitted = Number(settings.storageMonthlyUsd.toFixed(8));
   const committed = Number((subscriptionCommitted + storageCommitted).toFixed(8));
-  const active = (reservationState.get(db as object) || 0) + gpu.reserved + openMediaReservedUsd(db);
+  const active = (reservationState.get(db as object) || 0) + storedTextReserved + gpu.reserved + openMediaReservedUsd(db);
   const totalSpent = spend.spent + gpu.spent;
   const remaining = Number((effective - committed - totalSpent - active).toFixed(8));
   const unknownCostEvents = spend.unknown + gpu.unknown;
@@ -374,7 +406,7 @@ function querySubjectSpend(db: SqliteDatabase, caller: AiBudgetCaller, bounds = 
   }
 }
 
-function reserveSubject(db: SqliteDatabase, caller: AiBudgetCaller, limit: number, estimatedCostUsd: number | null, allowUnmetered: boolean): () => void {
+function checkSubjectAllowance(db: SqliteDatabase, caller: AiBudgetCaller, limit: number, estimatedCostUsd: number | null, allowUnmetered: boolean): void {
   if (estimatedCostUsd !== null && (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0)) {
     throw new AiBudgetError('AI request cost estimate is invalid', 'invalid_cost_estimate');
   }
@@ -386,13 +418,20 @@ function reserveSubject(db: SqliteDatabase, caller: AiBudgetCaller, limit: numbe
     throw new AiBudgetError('AI subject monthly budget is not available', 'unmetered_api_events');
   }
   const key = aiBudgetKey(caller);
+  const estimate = estimatedCostUsd || 0;
+  const current = subjectReservationState.get(db as object)?.get(key) || 0;
+  if (spend.spent + current + openTextReservedUsd(db, key) + openMediaReservedUsd(db, key) + estimate > limit + 1e-9) {
+    throw new AiBudgetError('AI subject monthly budget exceeded', 'request_would_exceed_subject_budget');
+  }
+}
+
+function reserveSubject(db: SqliteDatabase, caller: AiBudgetCaller, limit: number, estimatedCostUsd: number | null, allowUnmetered: boolean): () => void {
+  checkSubjectAllowance(db, caller, limit, estimatedCostUsd, allowUnmetered);
+  const key = aiBudgetKey(caller);
   const reservations = subjectReservationState.get(db as object) ?? new Map<string, number>();
   subjectReservationState.set(db as object, reservations);
   const estimate = estimatedCostUsd || 0;
   const current = reservations.get(key) || 0;
-  if (spend.spent + current + openMediaReservedUsd(db, key) + estimate > limit + 1e-9) {
-    throw new AiBudgetError('AI subject monthly budget exceeded', 'request_would_exceed_subject_budget');
-  }
   reservations.set(key, current + estimate);
   let released = false;
   return () => {
@@ -428,25 +467,30 @@ export function createAiBudgetGuard(db: SqliteDatabase, env: NodeJS.ProcessEnv =
   };
 }
 
+function checkGlobalAllowance(db: SqliteDatabase, env: NodeJS.ProcessEnv, settings: ReturnType<typeof config>, estimatedCostUsd: number | null): void {
+  if (estimatedCostUsd !== null && (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0)) {
+    throw new AiBudgetError('AI request cost estimate is invalid', 'invalid_cost_estimate');
+  }
+  if (estimatedCostUsd === null && !settings.allowUnmetered) {
+    throw new AiBudgetError('AI request has no measurable rate card', 'unmetered_request');
+  }
+  const status = getAiBudgetStatus(db, env);
+  const estimate = estimatedCostUsd || 0;
+  const effective = status.effective_budget_usd;
+  if (status.decision !== 'allow' || effective === null || status.spent_usd === null) {
+    throw new AiBudgetError('AI monthly budget is not available', status.reason);
+  }
+  if (status.spent_usd + status.active_reserved_usd + (status.committed_usd ?? 0) + estimate > effective + 1e-9) {
+    throw new AiBudgetError('AI monthly budget exceeded', 'request_would_exceed_monthly_budget');
+  }
+}
+
 function createGlobalGuard(db: SqliteDatabase, env: NodeJS.ProcessEnv, settings: ReturnType<typeof config>): AiBudgetGuard | undefined {
   if (settings.budget === null) return undefined;
   return {
     async reserve(estimatedCostUsd: number | null): Promise<() => void> {
-      if (estimatedCostUsd !== null && (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0)) {
-        throw new AiBudgetError('AI request cost estimate is invalid', 'invalid_cost_estimate');
-      }
-      if (estimatedCostUsd === null && !settings.allowUnmetered) {
-        throw new AiBudgetError('AI request has no measurable rate card', 'unmetered_request');
-      }
-      const status = getAiBudgetStatus(db, env);
+      checkGlobalAllowance(db, env, settings, estimatedCostUsd);
       const estimate = estimatedCostUsd || 0;
-      const effective = status.effective_budget_usd;
-      if (status.decision !== 'allow' || effective === null || status.spent_usd === null) {
-        throw new AiBudgetError('AI monthly budget is not available', status.reason);
-      }
-      if ((status.spent_usd ?? 0) + status.active_reserved_usd + (status.committed_usd ?? 0) + estimate > effective + 1e-9) {
-        throw new AiBudgetError('AI monthly budget exceeded', 'request_would_exceed_monthly_budget');
-      }
       const current = reservationState.get(db as object) || 0;
       reservationState.set(db as object, current + estimate);
       let released = false;
@@ -456,6 +500,35 @@ function createGlobalGuard(db: SqliteDatabase, env: NodeJS.ProcessEnv, settings:
         const latest = reservationState.get(db as object) || 0;
         reservationState.set(db as object, Math.max(0, latest - estimate));
       };
+    },
+  };
+}
+
+/** The hosted legacy gateway admits a provider attempt and writes its hold in one SQLite transaction. */
+export function createAiDurableBudgetGuard(db: DatabaseSync, env: NodeJS.ProcessEnv, caller: AiBudgetCaller): AiDurableBudgetGuard | undefined {
+  const settings = config(env);
+  const subjectKey = aiBudgetKey(caller);
+  const subjectLimit = subjectBudgets(env)?.get(subjectKey);
+  if (settings.budget === null && subjectLimit === undefined) return undefined;
+  return {
+    reserve(estimatedCostUsd, attempt) {
+      try {
+        return withImmediateTransaction(db, () => {
+          if (settings.budget !== null) checkGlobalAllowance(db, env, settings, estimatedCostUsd);
+          if (subjectLimit !== undefined) checkSubjectAllowance(db, caller, subjectLimit, estimatedCostUsd, settings.allowUnmetered);
+          const id = randomUUID();
+          db.prepare(`INSERT INTO ai_text_reservations
+            (id, request_id, route, prompt_version, provider, model, subject_key, subject, workspace, reserved_usd)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+              id, attempt.requestId, attempt.route, attempt.promptVersion, attempt.provider, attempt.model,
+              subjectKey, caller.subject, caller.workspace ?? null, estimatedCostUsd ?? 0,
+            );
+          return id;
+        });
+      } catch (error) {
+        if (error instanceof AiBudgetError) throw error;
+        throw new AiBudgetError('AI text reservation is unavailable', 'cost_signal_unavailable');
+      }
     },
   };
 }
@@ -504,7 +577,7 @@ export function checkMediaBudget(
     if (limit !== undefined) {
       const spend = querySubjectSpend(db, caller, bounds);
       if (spend.unknown > 0 && !settings.allowUnmetered) return { ok: false, reason: 'unmetered_api_events' };
-      const textReserved = subjectReservationState.get(db as object)?.get(key) || 0;
+      const textReserved = (subjectReservationState.get(db as object)?.get(key) || 0) + openTextReservedUsd(db, key);
       if (spend.spent + textReserved + openMediaReservedUsd(db, key) + amountUsd > limit + 1e-9) {
         return { ok: false, reason: 'request_would_exceed_subject_budget' };
       }
