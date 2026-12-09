@@ -69,6 +69,43 @@ unknown arguments are rejected before any HTTP call. Errors are a fixed message 
   `tsx`; the hosted service build and Dockerfile do not use it.
 - Tests: `npm test` (`tests/ai_gateway_mcp.test.ts`; fake `fetch`, in-memory MCP client, no network).
 
+## Web-grounded answers (SPEC-006)
+
+`POST /api/ai/answer` answers a question from a live web search and returns the sources it used. It goes to the
+primary provider's Responses API with the `web_search` tool, `store: false` and a Thai location, and reuses the
+generate path: auth, rate limit, shared admission, budget reserve/settle and telemetry. Spec:
+`specs/006-web-grounded-answer/spec.md`.
+
+- Off by default: the route answers 404 until `AI_ANSWER_ENABLED=true`. Scope `ai:search` (not `ai:generate`).
+- Body: `route`, `prompt_version`, `profile`, `privacy_class` (`public` or `internal` only), `token_budget`,
+  `max_output_tokens`, `reasoning_effort`, text-only `messages` (last one from the user), and optional
+  `search: { max_searches 1..5 (default 3), context_size low|medium|high, allowed_domains [bare hostnames, max 20] }`.
+  Other fields (tools, response formats, images) are refused.
+- Response: the generate response plus `citations` (max 20, `{title, url}`, http(s) only, de-duplicated) and
+  `searches` (billed searches run). Telemetry adds `endpoint: answer`, `web_search_calls` and `max_searches`; never the
+  question, answer, search queries or cited URLs.
+- Cost: tokens at the normal rate card plus `searches x AI_ANSWER_SEARCH_USD_PER_CALL`. The reservation covers
+  `max_searches` searches and `AI_ANSWER_SEARCH_INPUT_TOKENS_PER_CALL` search-content input tokens per search.
+- Fallback goes only to a fallback model on the same provider; a SPEC-005 second provider is never used here.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AI_ANSWER_ENABLED` | unset (off) | `true` turns the route on |
+| `AI_ANSWER_SEARCH_USD_PER_CALL` | unset | Price of one search (OpenAI: $10 per 1k calls = `0.01`). Unset or invalid = 503 |
+| `AI_ANSWER_MAX_SEARCHES` | `3` | Highest `max_searches` a caller may ask for (1..5) |
+| `AI_ANSWER_SEARCH_INPUT_TOKENS_PER_CALL` | `8000` | Search-content tokens reserved per search |
+
+`GET /api/ai/status` shows `answer: { enabled, configured, max_searches, search_usd_per_call }`.
+
+### MCP server (`ai-answer-mcp`)
+
+`mcp/ai-answer-mcp.ts` is a separate stdio MCP server with one tool, `ai_answer.ask` (`question`, optional
+`max_searches`, `context_size`, `allowed_domains`). Each call is one `POST /api/ai/answer` with fixed
+`privacy_class: public`, so send public questions only. It spends budget, so it is not part of the read-only
+`ai-gateway-mcp` and is not in `.mcp.json`. Same URL and token settings as `ai-gateway-mcp`, plus
+`EMPIRE_AI_ANSWER_TOKEN_FILE` (mode 600) for a token that carries `ai:search`. Run: `npm run mcp:answer` or
+`node mcp/answer-bin.mjs` (`bin: ai-answer-mcp`). Tests: `tests/ai_answer_mcp.test.ts`.
+
 ## Fallback on a second provider (SPEC-005)
 
 By default the fallback model (`AI_GATEWAY_FALLBACK_MODEL[_FAST|_BALANCED|_QUALITY]`) is called on the primary

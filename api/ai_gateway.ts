@@ -2,6 +2,17 @@ import { randomUUID } from 'crypto';
 import { AiBudgetError, type AiBudgetGuard } from './ai_budget.js';
 import type { AiAttemptAdmission, AiAttemptReservation } from './ai_shared_admission.js';
 import { InvalidAiRequest, messageText, parseJsonSchemaFormat, parseMessages, parseProviderToolCalls, parseTools, type GatewayToolCall } from './ai_tools.js';
+import {
+  answerStatus,
+  parseAnswerBody,
+  parseResponsesPayload,
+  readAnswerConfig,
+  responsesBody,
+  type AnswerCitation,
+  type AnswerConfig,
+  type AnswerSearch,
+  type ParsedAnswer,
+} from './ai_answer.js';
 
 export const AI_GATEWAY_CONTRACT = 'solo-empire.ai-gateway.v1';
 export const AI_TELEMETRY_CONTRACT = 'solo-empire.ai-telemetry.v1';
@@ -87,6 +98,10 @@ export interface AiGenerateResponse {
   content: string | null;
   /** Present only when the request had tools: the bounded calls for the caller to run. */
   tool_calls?: GatewayToolCall[];
+  /** SPEC-006, /api/ai/answer only: bounded sources the answer cites. */
+  citations?: AnswerCitation[];
+  /** SPEC-006, /api/ai/answer only: billed web searches the provider ran. */
+  searches?: number;
   output_trust: 'untrusted_model_output';
   finish_reason: string | null;
   usage: AiUsage;
@@ -141,6 +156,8 @@ export interface AiGatewayStatus {
     timeout_ms: number;
     reasoning_timeout_ms: number;
   };
+  /** SPEC-006: POST /api/ai/answer (web search with citations). */
+  answer: ReturnType<typeof answerStatus>;
   reason?: string;
 }
 
@@ -162,6 +179,11 @@ export interface AiGenerateOptions {
    * the service's authenticated probe route, never from the request body.
    */
   fallbackProbe?: boolean;
+  /**
+   * SPEC-006: 'answer' sends the request to the Responses API with web search (POST /api/ai/answer).
+   * Set by the service from the route, never from the request body. Default 'generate'.
+   */
+  mode?: 'generate' | 'answer';
 }
 
 /** primary_error_class recorded on probe rows, so fallback counters can leave them out. */
@@ -626,6 +648,7 @@ export function getAiGatewayStatus(env: NodeJS.ProcessEnv = process.env, subject
         120_000,
       ),
     },
+    answer: answerStatus(env),
   };
   try {
     const config = readConfig(env);
@@ -665,6 +688,8 @@ interface ValidatedRequest {
   imageCount: number;
   /** Bytes the provider bills as input beyond message text: tools, tool history, schema. */
   structuralBytes: number;
+  /** SPEC-006: web search settings; null for /api/ai/generate. */
+  answer: AnswerSearch | null;
 }
 
 const PRIVATE_SUBJECT = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/; // same as API_TOKENS_JSON subjects
@@ -715,17 +740,29 @@ function privateAllowed(config: PrivateRouteConfig, subject: string | undefined,
     && Boolean(config.routes.get(subject)?.has(route));
 }
 
-function validateRequest(input: unknown, config: GatewayConfig, allowPrivate: (route: string) => boolean = () => false): ValidatedRequest {
+function validateRequest(
+  input: unknown,
+  config: GatewayConfig,
+  allowPrivate: (route: string) => boolean = () => false,
+  answerConfig: AnswerConfig | null = null,
+): ValidatedRequest {
   if (!input || typeof input !== 'object') throw new AiGatewayError(400, 'Request body must be a JSON object');
   try {
-    return validateRequestBody(input as Record<string, unknown>, config, allowPrivate);
+    return validateRequestBody(input as Record<string, unknown>, config, allowPrivate, answerConfig);
   } catch (error) {
     if (error instanceof InvalidAiRequest) throw new AiGatewayError(400, error.message);
     throw error;
   }
 }
 
-function validateRequestBody(value: Record<string, unknown>, config: GatewayConfig, allowPrivate: (route: string) => boolean): ValidatedRequest {
+function validateRequestBody(
+  value: Record<string, unknown>,
+  config: GatewayConfig,
+  allowPrivate: (route: string) => boolean,
+  answerConfig: AnswerConfig | null,
+): ValidatedRequest {
+  // SPEC-006: the answer route takes a closed set of fields and text-only messages.
+  const answer = answerConfig ? parseAnswerBody(value, answerConfig) : null;
   const route = typeof value.route === 'string' ? value.route.trim() : '';
   const promptVersion = typeof value.prompt_version === 'string' ? value.prompt_version.trim() : '';
   if (!/^[A-Za-z0-9_.:/-]{1,64}$/.test(route)) throw new AiGatewayError(400, 'route is required and must be a safe identifier');
@@ -735,6 +772,10 @@ function validateRequestBody(value: Record<string, unknown>, config: GatewayConf
   if (!PROFILES.has(profile)) throw new AiGatewayError(400, 'profile must be fast, balanced, or quality');
   const privacyClass = (typeof value.privacy_class === 'string' ? value.privacy_class : 'internal') as AiPrivacyClass;
   if (!PRIVACY_CLASSES.has(privacyClass)) throw new AiGatewayError(400, 'privacy_class is invalid');
+  // SPEC-006 AC-03: a web search sends the question to a third-party search; never private data.
+  if (answer && privacyClass !== 'public' && privacyClass !== 'internal') {
+    throw new AiGatewayError(400, 'privacy_class must be public or internal for /api/ai/answer');
+  }
   if (privacyClass === 'restricted' || (privacyClass === 'private' && !allowPrivate(route))) {
     throw new AiGatewayError(403, 'Hosted AI generation is disabled for private or restricted data');
   }
@@ -815,12 +856,13 @@ function validateRequestBody(value: Record<string, unknown>, config: GatewayConf
     parallelToolCalls: tools.parallelToolCalls,
     imageCount: parsed.imageCount,
     structuralBytes,
+    answer,
   };
 }
 
-function endpoint(baseUrl: URL): URL {
+function endpoint(baseUrl: URL, path: 'chat/completions' | 'responses' = 'chat/completions'): URL {
   const base = baseUrl.toString().endsWith('/') ? baseUrl.toString() : `${baseUrl.toString()}/`;
-  return new URL('chat/completions', base);
+  return new URL(path, base);
 }
 
 function integerOrNull(value: unknown): number | null {
@@ -853,6 +895,8 @@ type AttemptSuccess = {
   content: string | null;
   /** Null when the request had no tools. */
   toolCalls: GatewayToolCall[] | null;
+  /** SPEC-006: the parsed web-grounded answer; null for /api/ai/generate. */
+  answer: ParsedAnswer | null;
 };
 
 type AttemptFailure = {
@@ -882,18 +926,24 @@ function costFor(inputTokens: number, outputTokens: number, inputRate: number | 
 async function callProvider(config: GatewayConfig, target: ProviderTarget, request: ValidatedRequest, model: string): Promise<AttemptSuccess | AttemptFailure> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
-  const body: Record<string, unknown> = { model, messages: request.messages, stream: false };
-  body[target.tokenParam] = request.maxOutputTokens;
-  if (target.sendTemperature) body.temperature = request.temperature;
   // SPEC-005 AC-05: 'omit' drops reasoning_effort for a provider that rejects it.
   const reasoningEffort = target.omitReasoningEffort ? null : request.reasoningEffort ?? target.reasoningEffort;
-  if (reasoningEffort) body.reasoning_effort = reasoningEffort;
-  if (request.responseFormat === 'json_object') body.response_format = { type: 'json_object' };
-  if (request.jsonSchemaFormat) body.response_format = request.jsonSchemaFormat;
-  if (request.tools) {
-    body.tools = request.tools;
-    if (request.toolChoice !== undefined) body.tool_choice = request.toolChoice;
-    if (request.parallelToolCalls !== undefined) body.parallel_tool_calls = request.parallelToolCalls;
+  let body: Record<string, unknown>;
+  if (request.answer) {
+    // SPEC-006: Responses API with web search; no temperature (reasoning models reject it).
+    body = responsesBody(model, request.messages, request.answer, request.maxOutputTokens, reasoningEffort);
+  } else {
+    body = { model, messages: request.messages, stream: false };
+    body[target.tokenParam] = request.maxOutputTokens;
+    if (target.sendTemperature) body.temperature = request.temperature;
+    if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+    if (request.responseFormat === 'json_object') body.response_format = { type: 'json_object' };
+    if (request.jsonSchemaFormat) body.response_format = request.jsonSchemaFormat;
+    if (request.tools) {
+      body.tools = request.tools;
+      if (request.toolChoice !== undefined) body.tool_choice = request.toolChoice;
+      if (request.parallelToolCalls !== undefined) body.parallel_tool_calls = request.parallelToolCalls;
+    }
   }
 
   const controller = new AbortController();
@@ -902,7 +952,7 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
   let payload: any;
   try {
     try {
-      providerResponse = await fetch(endpoint(target.baseUrl), {
+      providerResponse = await fetch(endpoint(target.baseUrl, request.answer ? 'responses' : 'chat/completions'), {
         method: 'POST',
         headers,
         // A redirect would re-send the prompt (possibly private) to a host nobody checked or attested.
@@ -945,6 +995,21 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
   }
 
   const invalid = (message: string): AttemptFailure => ({ kind: 'failure', model, status: 502, message, errorClass: 'invalid_response', httpRejected: false, retryable: false });
+  // Provider implementations can ignore the output cap or return an unexpected
+  // payload. Keep the response bounded before it crosses the API boundary.
+  const maxResponseBytes = Math.min(
+    config.maxContextChars * 4,
+    Math.max(1_024, request.maxOutputTokens * 16),
+  );
+  if (request.answer) {
+    const answer = parseResponsesPayload(payload);
+    if (!answer) return invalid('AI provider response did not contain text content');
+    const citationBytes = answer.citations.reduce((sum, c) => sum + Buffer.byteLength(c.title, 'utf8') + c.url.length, 0);
+    if (Buffer.byteLength(answer.content, 'utf8') > maxResponseBytes) return invalid('AI provider response exceeded the output limit');
+    // Citations are bounded on their own (20 x (300 + 2048) chars at most), outside the text allowance.
+    if (citationBytes > 64 * 1024) return invalid('AI provider response exceeded the output limit');
+    return { kind: 'success', model, payload, content: answer.content, toolCalls: null, answer };
+  }
   const choice = payload?.choices?.[0];
   const rawContent = choice?.message?.content;
   let toolCalls: GatewayToolCall[] | null = null;
@@ -963,12 +1028,6 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
     if (typeof rawContent !== 'string') return invalid('AI provider response did not contain text content');
     content = rawContent;
   }
-  // Provider implementations can ignore the output cap or return an unexpected
-  // payload. Keep the response bounded before it crosses the API boundary.
-  const maxResponseBytes = Math.min(
-    config.maxContextChars * 4,
-    Math.max(1_024, request.maxOutputTokens * 16),
-  );
   // Tool-call names and arguments are model output too and share the same allowance.
   const responseBytes = (content === null ? 0 : Buffer.byteLength(content, 'utf8'))
     + (toolCalls ?? []).reduce((sum, call) => sum + Buffer.byteLength(call.name, 'utf8') + Buffer.byteLength(call.arguments, 'utf8'), 0);
@@ -979,7 +1038,7 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
   if (request.jsonSchemaFormat && (toolCalls === null || toolCalls.length === 0)) {
     try { JSON.parse(content as string); } catch { return invalid('AI provider response was not valid JSON'); }
   }
-  return { kind: 'success', model, payload, content, toolCalls };
+  return { kind: 'success', model, payload, content, toolCalls, answer: null };
 }
 
 export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = process.env, options: AiGenerateOptions = {}): Promise<{ response: AiGenerateResponse; telemetry: AiTelemetryEvent }> {
@@ -993,35 +1052,56 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     throw new AiGatewayError(503, message, telemetryForError(runId, { route: 'unknown', prompt_version: 'unknown', tokenBudget: 0 }, null, null, performance.now() - started, 'error', 'not_configured'));
   }
   const privateRoutes = readPrivateRoutes(env);
-  const request = validateRequest(input, config, (route) => privateAllowed(privateRoutes, options.privateRouteSubject, route));
+  // SPEC-006 AC-04: the answer route fails closed when it is off or its search price is missing.
+  let answerConfig: AnswerConfig | null = null;
+  if (options.mode === 'answer') {
+    answerConfig = readAnswerConfig(env);
+    if (!answerConfig.enabled || answerConfig.searchUsdPerCall === null) {
+      throw new AiGatewayError(503, 'AI answer search is not configured', telemetryForError(runId, { route: 'unknown', prompt_version: 'unknown', tokenBudget: 0 }, null, null, performance.now() - started, 'error', 'not_configured'));
+    }
+  }
+  const request = validateRequest(input, config, (route) => privateAllowed(privateRoutes, options.privateRouteSubject, route), answerConfig);
   // SPEC-004: a scoped subject may have its own model and prices for this profile, with no fallback.
   const subjectModel = options.modelSubject ? config.subjectModels.get(options.modelSubject)?.[request.profile] : undefined;
   const primaryModel = subjectModel?.model ?? config.models[request.profile];
   // Private data goes to a fallback model only when the owner attested that provider too.
   const privateFallbackAllowed = privateRoutes.fallbackAttested
     && (!config.fallbackTarget.secondProvider || privateRoutes.secondProviderAttested);
+  // SPEC-006 AC-11: a second provider may not serve the Responses API or web search, so the answer
+  // route falls back only to a model on the same provider.
   const fallbackModel = subjectModel || (request.privacyClass === 'private' && !privateFallbackAllowed)
+    || (request.answer && config.fallbackTarget.secondProvider)
     ? null
     : config.fallbackModels[request.profile];
   const subjectModelMetadata: AiTelemetryEvent['metadata'] = subjectModel ? { subject_model: true } : {};
   // Byte count provides a conservative text-token allowance, including Thai;
   // chars / 4 is only a heuristic and must not be used as a cost ceiling.
   // Tools, tool history, the JSON schema and images are billed as input too.
+  // SPEC-006 AC-05: each search is billed per call and its content as input tokens, so the
+  // reservation covers the most searches the request allows and a token allowance for each.
+  const searchPrice = answerConfig?.searchUsdPerCall ?? 0;
+  const reservedSearches = request.answer?.maxSearches ?? 0;
+  const searchTokensPerCall = answerConfig?.searchInputTokensPerCall ?? 0;
+  const withSearches = (cost: number | null, searches: number, round: boolean): number | null => {
+    if (cost === null || searches === 0) return cost;
+    const total = cost + searches * searchPrice;
+    return round ? Number(total.toFixed(8)) : total;
+  };
   const estimatedInputTokens = request.messages.reduce((sum, message) => sum + Buffer.byteLength(messageText(message), 'utf8') + 32, 0)
-    + request.structuralBytes + request.imageCount * config.imageTokenEstimate;
+    + request.structuralBytes + request.imageCount * config.imageTokenEstimate + reservedSearches * searchTokensPerCall;
   const ratesFor = (fallback: boolean): [number | null, number | null] => fallback
     ? [config.fallbackInputRatePer1k, config.fallbackOutputRatePer1k]
     : subjectModel
       ? [subjectModel.inputRatePer1k, subjectModel.outputRatePer1k]
       : [config.inputRatePer1k, config.outputRatePer1k];
-  const estimateFor = (fallback: boolean) => costFor(estimatedInputTokens, request.maxOutputTokens, ...ratesFor(fallback));
+  const estimateFor = (fallback: boolean) => withSearches(costFor(estimatedInputTokens, request.maxOutputTokens, ...ratesFor(fallback)), reservedSearches, true);
   // Shared microUSD ceilings must use the unrounded cost. Telemetry retains its
   // historical eight-decimal representation for backwards compatibility.
   const sharedCostFor = (input: number, output: number, fallback: boolean): number | null => {
     const [inputRate, outputRate] = ratesFor(fallback);
     return inputRate === null || outputRate === null ? null : (input * inputRate + output * outputRate) / 1000;
   };
-  const sharedEstimateFor = (fallback: boolean) => sharedCostFor(estimatedInputTokens, request.maxOutputTokens, fallback);
+  const sharedEstimateFor = (fallback: boolean) => withSearches(sharedCostFor(estimatedInputTokens, request.maxOutputTokens, fallback), reservedSearches, false);
 
   const providerFor = (fallback: boolean) => fallback ? config.fallbackTarget.name : config.providerName;
 
@@ -1115,7 +1195,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       throw new AiGatewayError(outcome.status, outcome.message, failureTelemetry(runId, outcome, fallbackUsed, latencyMs, fallbackMetadata));
     }
 
-    const { payload, content, model, toolCalls } = outcome;
+    const { payload, content, model, toolCalls, answer } = outcome;
+    // SPEC-006 AC-06: settle the searches the provider actually ran, not the reserved maximum.
+    const searches = answer?.searches ?? 0;
+    const answerMetadata: AiTelemetryEvent['metadata'] = answer
+      ? { endpoint: 'answer', web_search_calls: searches, max_searches: reservedSearches }
+      : {};
     const shapeMetadata: AiTelemetryEvent['metadata'] = request.tools || request.imageCount > 0
       ? {
         has_tools: Boolean(request.tools),
@@ -1140,7 +1225,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     const outputFromTotal = outputTokens === null && totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens;
     const billedInput = inputTokens ?? (inputFromTotal ? totalTokens! - outputTokens! : estimatedInputTokens);
     const billedOutput = outputTokens ?? (outputFromTotal ? totalTokens! - inputTokens! : request.maxOutputTokens);
-    const actualCost = inputTokens !== null && outputTokens !== null
+    const tokenCost = inputTokens !== null && outputTokens !== null
       ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
       : usageEstimated
         ? inputTokens === null && outputTokens === null && totalTokens !== null
@@ -1148,7 +1233,9 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
           ? costFor(totalTokens, 0, Math.max(...ratesFor(true).map((rate) => rate ?? 0)), 0)
           : costFor(billedInput, billedOutput, ...ratesFor(true))
         : null;
-    const status = totalTokens !== null && totalTokens > request.tokenBudget ? 'budget_exceeded' : 'success';
+    const actualCost = withSearches(tokenCost, searches, true);
+    // Search content tokens come on top of the caller's token_budget (SPEC-006 §4).
+    const status = totalTokens !== null && totalTokens > request.tokenBudget + searches * searchTokensPerCall ? 'budget_exceeded' : 'success';
     const telemetry: AiTelemetryEvent = {
       run_id: runId,
       route: request.route,
@@ -1174,6 +1261,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         ...shapeMetadata,
         ...fallbackMetadata,
         ...subjectModelMetadata,
+        ...answerMetadata,
         ...(usageEstimated ? { cost_source: 'reserved_estimate' } : {}),
       },
     };
@@ -1183,12 +1271,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     // the reservation when the reported side alone is larger than the estimate.
     // Total-only usage is settled with the same higher-rate pricing the telemetry uses.
     const higherRate = Math.max(...ratesFor(true).map((rate) => rate ?? 0));
-    await sharedReservation?.settle(inputTokens !== null && outputTokens !== null
+    await sharedReservation?.settle(withSearches(inputTokens !== null && outputTokens !== null
       ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
       : !usageEstimated ? null
         : inputTokens === null && outputTokens === null && totalTokens !== null
           ? (totalTokens * higherRate) / 1000
-          : sharedCostFor(billedInput, billedOutput, true));
+          : sharedCostFor(billedInput, billedOutput, true), searches, false));
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,
@@ -1201,8 +1289,11 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         fallback_used: fallbackUsed,
         content,
         ...(toolCalls !== null ? { tool_calls: toolCalls } : {}),
+        ...(answer ? { citations: answer.citations, searches } : {}),
         output_trust: 'untrusted_model_output',
-        finish_reason: typeof payload?.choices?.[0]?.finish_reason === 'string' ? payload.choices[0].finish_reason : null,
+        finish_reason: answer
+          ? answer.finishReason
+          : typeof payload?.choices?.[0]?.finish_reason === 'string' ? payload.choices[0].finish_reason : null,
         usage,
         token_budget: request.tokenBudget,
         latency_ms: latencyMs,

@@ -11,7 +11,8 @@
     "test": "tsx --test tests/*.ts",
     "typecheck": "tsc --noEmit -p .",
     "build": "npm --prefix api/ai-gateway-service ci --no-audit --no-fund && npm --prefix api/ai-gateway-service run build",
-    "mcp": "node mcp/bin.mjs"
+    "mcp": "node mcp/bin.mjs",
+    "mcp:answer": "node mcp/answer-bin.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.1",
@@ -24,6 +25,7 @@
     "zod": "^4.6.6"
   },
   "bin": {
-    "ai-gateway-mcp": "mcp/bin.mjs"
+    "ai-gateway-mcp": "mcp/bin.mjs",
+    "ai-answer-mcp": "mcp/answer-bin.mjs"
   }
 }
