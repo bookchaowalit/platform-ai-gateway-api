@@ -27,6 +27,7 @@ import { AiBudgetError, createAiBudgetGuard, getAiBudgetStatus, subjectBudgetCon
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import { createScopedTokenAuthenticator, type AuthResult } from '../auth.js';
 import { decideMediaRoute, MediaRouteError, parseMediaRouteInput } from '../media_router.js';
+import { readAnswerConfig } from '../ai_answer.js';
 import { captureError } from './sentry.js';
 import { fallbackActivity, type TelemetryStore } from './store.js';
 import { createWorkspaceJwtAuthenticator, type WorkspaceAuthResult } from '../workspace_auth.js';
@@ -322,10 +323,11 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     metadata: { ...event.metadata, subject, ...(workspace ? { workspace_id: workspace } : {}), service: AI_GATEWAY_SERVICE_CONTRACT },
   });
 
-  async function handleGenerate(req: IncomingMessage, res: ServerResponse, probe = false): Promise<void> {
+  async function handleGenerate(req: IncomingMessage, res: ServerResponse, probe = false, mode: 'generate' | 'answer' = 'generate'): Promise<void> {
     const started = performance.now();
     const elapsed = () => Number((performance.now() - started).toFixed(3));
-    const result: WorkspaceAuthResult = await auth.authenticate(req, probe ? 'ai:probe' : 'ai:generate');
+    // SPEC-006 Q1: a web search costs extra per call, so the answer route has its own scope.
+    const result: WorkspaceAuthResult = await auth.authenticate(req, probe ? 'ai:probe' : mode === 'answer' ? 'ai:search' : 'ai:generate');
     const allowedMethods = probe ? ['scoped'] : ['scoped', 'workspace-jwt', 'identity-jwt'];
     if (!result.authorized || !allowedMethods.includes(result.method) || !result.subject) {
       logRun({ subject: result.subject, http_status: result.status || 401, code: 'unauthorized', request_ms: elapsed() });
@@ -405,6 +407,7 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
           attemptAdmission: shared?.forCaller(result.authorization!),
           recordTelemetry: (event) => store.record(withSubject(event, subject, result.workspace)),
           fallbackProbe: probe,
+          mode,
         });
         logRun({ subject, http_status: 200, code: 'ok', request_ms: elapsed() }, generated.telemetry);
         if (probe) {
@@ -503,6 +506,12 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     if (path === '/api/ai/generate') {
       if (method !== 'POST') return sendError(res, 405, 'Method Not Allowed', 'method_not_allowed', { Allow: 'POST' });
       return handleGenerate(req, res);
+    }
+
+    // SPEC-006 AC-01: switched off, the route does not exist.
+    if (path === '/api/ai/answer' && readAnswerConfig(env).enabled) {
+      if (method !== 'POST') return sendError(res, 405, 'Method Not Allowed', 'method_not_allowed', { Allow: 'POST' });
+      return handleGenerate(req, res, false, 'answer');
     }
 
     if (await media.handle(req, res, path, method)) return;
