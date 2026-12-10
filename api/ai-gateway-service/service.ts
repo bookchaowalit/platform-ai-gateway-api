@@ -315,6 +315,8 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     authFailure,
     maxBodyBytes,
     log,
+    // Media spends the same workspace quota as text (shared admission mode only).
+    admissionFor: shared ? (authorization) => shared.forCaller(authorization) : undefined,
   });
   const stopMediaHousekeeping = media.startHousekeeping(options.mediaHousekeepingMs ?? 10_000);
 

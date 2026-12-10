@@ -80,6 +80,19 @@ charge. A failed settlement returns503 and does not trigger another provider
 attempt. A failed primary may use one fallback only after its separate budget
 reservation succeeds; the primary's unknown charge remains reserved.
 
+**Media (SPEC-003, `POST /api/ai/media/requests`).** In shared mode a media
+request also reserves the workspace and platform USD budgets, for the price of
+the attempts it will queue, before anything is written or queued. A quota
+refusal is `429 budget_exceeded` (`reason: shared_quota_exhausted`); an
+unavailable admission is `503 admission_unavailable`, and nothing is queued
+either way. A queued request settles at its full reserved price (the most its
+attempts may cost); a failed attempt's refund is returned to the local SQLite
+caps only, like the text path's unknown charges. A request that is not queued
+(local cap, idempotency conflict, price change) settles at0. A dry run and an
+idempotent replay reserve nothing. Known gap: a media fallback attempt
+(`policy.fallback_depth` > 0) is reserved against the local caps only, because
+it is decided after the caller's token is gone.
+
 Data's composite operation can conservatively retain a global leg after a
 tenant denial or interruption. Operators reconcile such retained reservations
 from the data-owned durable mapping and provider evidence; clients must not

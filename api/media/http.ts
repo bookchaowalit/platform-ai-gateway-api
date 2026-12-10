@@ -17,6 +17,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import type { WorkspaceAuthResult } from '../workspace_auth.js';
 import type { AiTelemetryEvent } from '../ai_gateway.js';
+import type { AiAttemptAdmission } from '../ai_shared_admission.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { parsePayloadKeys, type SignedQueueMessage } from './crypto.js';
 import { createMediaJobs, effectiveMaxPromptChars, type MediaCaller, type MediaJobs, type MediaResult } from './jobs.js';
@@ -41,6 +42,11 @@ export interface MediaHttpDeps {
   fetchImpl?: typeof fetch;
   now?: () => Date;
   log?: (line: Record<string, string | number | boolean | null>) => void;
+  /**
+   * Shared admission mode: the workspace quota for a caller's Authorization header, the same one the
+   * text path reserves on. Undefined in legacy mode (local SQLite caps only).
+   */
+  admissionFor?: (authorization: string) => AiAttemptAdmission;
 }
 
 export interface MediaHttp {
@@ -178,7 +184,13 @@ export function createMediaHttp(deps: MediaHttpDeps): MediaHttp {
       const outside = problems().filter((p) => !jobs.problems().includes(p));
       if (outside.length) return send(res, { status: 503, body: { error: 'media_disabled', message: 'media generation is not configured' } });
       const idempotencyKey = req.headers['idempotency-key'];
-      const created = await jobs.create(callerOf(result), parsed.body, { idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined });
+      let admission: AiAttemptAdmission | undefined;
+      if (deps.admissionFor && !dryRun) {
+        // Shared mode admits only callers it can charge: no workspace authorization, no media.
+        if (!result.authorization) return send(res, { status: 503, body: { error: 'admission_unavailable', reason: 'shared_admission_unavailable' } });
+        admission = deps.admissionFor(result.authorization);
+      }
+      const created = await jobs.create(callerOf(result), parsed.body, { idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined, admission });
       deps.log?.({ ts: now().toISOString(), event: 'media.request', subject: result.subject, http_status: created.status, code: (created.body as { error?: string }).error ?? 'ok' });
       return send(res, created);
     } finally {

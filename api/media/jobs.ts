@@ -19,6 +19,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import { aiBudgetKey, checkMediaBudget } from '../ai_budget.js';
+import { SharedAdmissionError, type AiAttemptAdmission, type AiAttemptReservation } from '../ai_shared_admission.js';
 import type { AiTelemetryEvent } from '../ai_gateway.js';
 import {
   canonicalHash,
@@ -75,7 +76,11 @@ export interface MediaSigner {
 export interface MediaJobs {
   /** Problems that keep media off (no values); empty when media is usable. */
   problems(): string[];
-  create(caller: MediaCaller, body: unknown, options: { idempotencyKey?: string }): Promise<MediaResult>;
+  /**
+   * `admission` (shared admission mode): the workspace's durable quota, reserved for the request's
+   * price before anything is queued, exactly like the text path. Refused there means refused here.
+   */
+  create(caller: MediaCaller, body: unknown, options: { idempotencyKey?: string; admission?: AiAttemptAdmission }): Promise<MediaResult>;
   lease(attemptId: string, body: unknown): Promise<MediaResult>;
   report(attemptId: string, body: unknown): Promise<MediaResult>;
   heartbeat(attemptId: string, body: unknown): Promise<MediaResult>;
@@ -380,7 +385,7 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     return { status: 200, body: { id: row.id, status: row.status, attempts, reserved_usd: row.reserved_usd, poll_after_ms: 2_000, idempotent_replay: true } };
   }
 
-  async function create(caller: MediaCaller, raw: unknown, options: { idempotencyKey?: string }): Promise<MediaResult> {
+  async function create(caller: MediaCaller, raw: unknown, options: { idempotencyKey?: string; admission?: AiAttemptAdmission }): Promise<MediaResult> {
     if (problems().length) return problem(503, 'media_disabled');
     const validated = validate(raw);
     if (!validated.ok) return validated.result;
@@ -428,6 +433,28 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
     const at = now();
     const attemptIds: string[] = [];
 
+    // Shared admission: reserve the request's price on the workspace quota before the local
+    // transaction (the quota lives in another service, so it cannot join it). A replay of an existing
+    // request reserves nothing; a request that ends up not queued settles its reservation at 0.
+    let sharedReservation: AiAttemptReservation | undefined;
+    let sharedUsd = 0;
+    if (options.admission) {
+      const existing = options.idempotencyKey ? selectRequestByKey.get(subjectKey, options.idempotencyKey) as RequestRow | undefined : undefined;
+      if (existing) return existing.request_hash === requestHash ? existingResponse(existing) : problem(409, 'idempotency_conflict');
+      const priced = routeOnce((usd) => checkMediaBudget(db, env, budgetCaller, usd).ok);
+      if (priced.selected.length) {
+        sharedUsd = money(priced.selected.reduce((t, s) => t + s.reserved_usd, 0));
+        try {
+          sharedReservation = await options.admission.reserve(sharedUsd);
+        } catch (error) {
+          const refused = error instanceof SharedAdmissionError ? error : new SharedAdmissionError(503, 'shared_admission_unavailable');
+          return refused.status === 429
+            ? problem(429, 'budget_exceeded', { reason: 'shared_quota_exhausted' })
+            : problem(503, 'admission_unavailable', { reason: refused.code });
+        }
+      }
+    }
+
     db.exec('BEGIN IMMEDIATE');
     let outcome: MediaResult | undefined;
     try {
@@ -455,6 +482,9 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
           if (paramProblem) outcome = problem(400, 'invalid_request', { detail: paramProblem });
           else if (request.expected_reserved_usd !== undefined && Math.round(request.expected_reserved_usd * 100) !== Math.round(reserved * 100)) {
             outcome = problem(409, 'price_changed', { reserved_usd: reserved });
+          } else if (options.admission && reserved > sharedUsd) {
+            // The price rose between the shared reservation and now: never queue more than was admitted.
+            outcome = problem(409, 'price_changed', { reserved_usd: reserved });
           } else {
             insertRequest.run(requestId, subjectKey, caller.subject, caller.workspace ?? '', request.kind, request.profile ?? null, request.route,
               reserved, promptHash, requestHash, options.idempotencyKey ?? null, iso(at), iso(at));
@@ -480,14 +510,25 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
+      await settleShared(sharedReservation, 0);
       if (error instanceof Error && /UNIQUE constraint failed: media_requests\.subject_key, media_requests\.idempotency_key/.test(error.message) && options.idempotencyKey) {
         const existing = selectRequestByKey.get(subjectKey, options.idempotencyKey) as RequestRow | undefined;
         if (existing) return existing.request_hash === requestHash ? existingResponse(existing) : problem(409, 'idempotency_conflict');
       }
       throw error;
     }
+    // Queued: the quota keeps the full reserved price (the most the attempts may cost; a failed
+    // attempt's refund is local only, like the text path's ambiguous outcomes). Not queued: nothing
+    // was spent, so the reservation settles at 0.
+    await settleShared(sharedReservation, attemptIds.length ? sharedUsd : 0);
     if (attemptIds.length) await dispatch(attemptIds);
     return outcome as MediaResult;
+  }
+
+  /** A failed settle leaves the reservation charged in the quota (operator reconciliation), never released. */
+  async function settleShared(reservation: AiAttemptReservation | undefined, usd: number): Promise<void> {
+    if (!reservation) return;
+    try { await reservation.settle(usd); } catch { /* stays charged; see ai_shared_admission.ts */ }
   }
 
   // ---------------------------------------------------------------- dispatch (rule 7)
