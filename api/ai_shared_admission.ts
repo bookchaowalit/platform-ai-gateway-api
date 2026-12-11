@@ -3,6 +3,7 @@
  * operator reconciliation. Data expiry never implies automatic budget release.
  */
 import { randomUUID } from 'node:crypto';
+import { readBoundedResponseJson } from './response_json.js';
 import { createWorkspaceJwtAuthenticator } from './workspace_auth.js';
 
 export class SharedAdmissionError extends Error {
@@ -76,22 +77,9 @@ export function createSharedAdmission(env: NodeJS.ProcessEnv) {
         await response.body?.cancel();
         throw new SharedAdmissionError(response.status === 429 ? 429 : 503, response.status === 429 ? 'shared_quota_exhausted' : 'shared_admission_unavailable');
       }
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error();
-      let size = 0;
-      const chunks: Uint8Array[] = [];
-      try {
-        while (true) {
-          const part = await reader.read();
-          if (part.done) break;
-          size += part.value.length;
-          if (size > MAX_RESPONSE) { await reader.cancel(); throw new Error(); }
-          chunks.push(part.value);
-        }
-      } finally { reader.releaseLock(); }
-      const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const value = await readBoundedResponseJson(response, MAX_RESPONSE);
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
-      return value;
+      return value as Record<string, unknown>;
     } catch (error) {
       if (error instanceof SharedAdmissionError) throw error;
       throw new SharedAdmissionError(503, 'shared_admission_unavailable');

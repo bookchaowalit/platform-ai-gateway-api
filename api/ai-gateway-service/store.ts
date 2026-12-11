@@ -8,8 +8,8 @@
  * persistent volume keeps the cap effective across restarts and redeploys.
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { AiTelemetryEvent } from '../ai_gateway.js';
@@ -78,22 +78,37 @@ export function loadTelemetryMigration(env: NodeJS.ProcessEnv = process.env, mod
   throw new Error(`migrations ${MIGRATION_FILES.join(', ')} were not found`);
 }
 
-export function openTelemetryStore(path: string, migrationSql: string): TelemetryStore {
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
-  const db = new DatabaseSync(path);
+export function assertTelemetrySchema(db: DatabaseSync): void {
+  const table = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_run_telemetry'").get();
+  if (!table) throw new Error('SQLite ledger has no initialized ai_run_telemetry table');
+  const columns = new Set(db.prepare('PRAGMA table_info(ai_run_telemetry)').all().map((row) => row.name));
+  const missing = REQUIRED_COLUMNS.filter((column) => !columns.has(column));
+  if (missing.length) throw new Error(`SQLite ledger is missing columns: ${missing.join(', ')}`);
+}
+
+export function openTelemetryStore(path: string, migrationSql: string, options: { requireExisting?: boolean } = {}): TelemetryStore {
+  const { requireExisting = false } = options;
+  const location = requireExisting ? resolve(path) : path;
+  if (requireExisting) {
+    const file = statSync(location, { throwIfNoEntry: false });
+    if (!path || path === ':memory:' || !file?.isFile() || file.size === 0) {
+      throw new Error('Production SQLite ledger is missing or empty; check the data volume');
+    }
+  } else if (path !== ':memory:') {
+    mkdirSync(dirname(path), { recursive: true });
+  }
+  const db = new DatabaseSync(location);
   try {
     db.exec('PRAGMA busy_timeout = 5000');
+    // Validate the exact handle the server will serve from, before applying any schema changes.
+    if (requireExisting) assertTelemetrySchema(db);
     if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
     // Spend rows gate the monthly budget, so favor durability over latency.
     db.exec('PRAGMA synchronous = FULL');
     // SPEC-003 §4.7 rule 9: deleted payload ciphertext is overwritten (a connection setting).
     db.exec('PRAGMA secure_delete = ON');
     db.exec(migrationSql);
-    const columns = new Set(
-      (db.prepare('PRAGMA table_info(ai_run_telemetry)').all() as Array<{ name: string }>).map((row) => row.name),
-    );
-    const missing = REQUIRED_COLUMNS.filter((column) => !columns.has(column));
-    if (missing.length) throw new Error(`ai_run_telemetry is missing columns: ${missing.join(', ')}`);
+    if (!requireExisting) assertTelemetrySchema(db);
   } catch (error) {
     db.close();
     throw error;

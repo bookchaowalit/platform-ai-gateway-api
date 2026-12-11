@@ -51,6 +51,10 @@ After a merge, check the deployment and health:
 curl -fsS https://api.bookchaowalit.com/healthz
 ```
 
+Production startup requires an initialized SQLite ledger at `AI_GATEWAY_DB_PATH`.
+Confirm the volume and its spend ledger before rollout. For a fresh installation
+or volume recovery, use the explicit [ledger operations](docs/diagrams/14-backup-dr.md#ledger-operations).
+
 ## MCP server (`ai-gateway-mcp`)
 
 `mcp/ai-gateway-mcp.ts` is the gateway's MCP server (stdio, `@modelcontextprotocol/sdk`). It is read-only: three tools
@@ -128,6 +132,9 @@ makes the service refuse to start. Subject-model calls (SPEC-004) still never fa
 second provider only with both `AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED` and
 `AI_GATEWAY_FALLBACK_PROVIDER_PRIVATE_DATA_ATTESTED` (set the second one only after checking that provider's retention
 and training settings). Provider calls never follow redirects. `GET /api/ai/status` shows `fallback_provider` (name and whether URL and key are set, never their values).
+
+An oversized provider response body is canceled before JSON parsing and returns HTTP 502 with
+`invalid_response` in telemetry. [SPEC-005 AC-11](specs/005-cross-provider-fallback/spec.md#3-behaviour) defines the byte limit and cost handling.
 
 ### Fallback watch
 

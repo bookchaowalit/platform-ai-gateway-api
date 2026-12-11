@@ -129,6 +129,97 @@ test('gateway rejects provider text that exceeds the bounded output allowance', 
   }
 });
 
+test('AC-11 cancels an oversized provider body before reading the rest and keeps its reservation', async (t) => {
+  const source = new TextEncoder();
+  const chunks = [
+    '{"choices":[{"message":{"content":"OK"}}],"details":"synthetic-provider-data',
+    'x'.repeat(128 * 1024),
+    'x'.repeat(128 * 1024),
+    'x'.repeat(16 * 1024),
+    '"}',
+  ];
+  let reads = 0;
+  let canceled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (reads === chunks.length) controller.close();
+      else controller.enqueue(source.encode(chunks[reads++]));
+    },
+    cancel() { canceled = true; },
+  }, { highWaterMark: 0 });
+  const provider = t.mock.method(globalThis, 'fetch', async () => new Response(stream));
+  const records: NonNullable<AiGatewayError['telemetry']>[] = [];
+  const settlements: Array<number | null> = [];
+
+  await assert.rejects(
+    // Pin the request size so the third data chunk is the one beyond the body limit.
+    () => generateAi({ ...request, max_output_tokens: 64 }, configuredEnv({
+      AI_GATEWAY_FALLBACK_MODEL: 'configured-backup',
+      AI_GATEWAY_ERROR_COST_POLICY: 'bounded',
+    }), {
+      recordTelemetry: (event) => records.push(event),
+      attemptAdmission: { reserve: async () => ({ settle: async (cost) => { settlements.push(cost); } }) },
+    }),
+    (error: unknown) => error instanceof AiGatewayError && error.status === 502
+      && error.message === 'AI provider response exceeded the body limit',
+  );
+  assert.equal(provider.mock.callCount(), 1);
+  assert.equal(canceled, true);
+  assert.equal(reads, chunks.length - 1);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].metadata.error_class, 'invalid_response');
+  assert.ok((records[0].estimated_cost_usd ?? 0) > 0);
+  assert.doesNotMatch(JSON.stringify(records), /synthetic-provider-data/);
+  assert.deepEqual(settlements, [null]);
+});
+
+test('AC-11 retains split UTF-8 and JSON escapes in an allowed provider body', async (t) => {
+  const text = 'เรียบร้อย\n"เสร็จ"';
+  const body = Buffer.from(JSON.stringify({
+    choices: [{ message: { content: text } }],
+    usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 },
+    details: 'x'.repeat(128 * 1024),
+  }));
+  const splitAt = body.indexOf(Buffer.from('เร')) + 1;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(body.subarray(0, splitAt));
+      controller.enqueue(body.subarray(splitAt));
+      controller.close();
+    },
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response(stream));
+
+  const { response } = await generateAi(request, configuredEnv());
+  assert.equal(response.content, text);
+  assert.equal(response.usage.total_tokens, 7);
+});
+
+test('AC-11 keeps the provider deadline active while the response body stalls', { timeout: 5_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let waitingForBody = () => {};
+  const bodyRead = new Promise<void>((resolve) => { waitingForBody = resolve; });
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, init: RequestInit) => {
+    const signal = init.signal!;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.from('{"choices":['));
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      },
+      pull() { waitingForBody(); },
+    }, { highWaterMark: 0 });
+    return new Response(stream);
+  });
+  const result = generateAi(request, configuredEnv({ AI_GATEWAY_TIMEOUT_MS: '1000' }));
+  const rejected = assert.rejects(result,
+    (error: unknown) => error instanceof AiGatewayError && error.status === 504
+      && error.telemetry?.metadata.error_class === 'timeout');
+
+  await bodyRead;
+  t.mock.timers.tick(1_000);
+  await rejected;
+});
+
 test('gateway maps provider timeout and rate limit to bounded error classes', async () => {
   const originalFetch = globalThis.fetch;
   const telemetry: any[] = [];
