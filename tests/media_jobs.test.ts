@@ -7,6 +7,7 @@ import { createAiBudgetGuard } from '../api/ai_budget.js';
 import { parsePayloadKeys, queueMessageSignature, refMac, type SignedQueueMessage } from '../api/media/crypto.js';
 import { createMediaJobs, type MediaJobs, type MediaJobsDeps } from '../api/media/jobs.js';
 import { MEDIA_GENERATION_REGISTRY_SCHEMA, type MediaGenerationRegistry } from '../api/media/registry.js';
+import { SharedAdmissionError, type AiAttemptAdmission } from '../api/ai_shared_admission.js';
 
 const QUEUE_KEY = 'MARKER_queue_key_for_tests_only_32b';
 const PAYLOAD_KEYS = parsePayloadKeys(JSON.stringify({ current: 'k1', keys: { k1: Buffer.alloc(32, 7).toString('base64') } }));
@@ -1192,4 +1193,57 @@ test('Codex: the TTL pass closes the attempt as it is now, not as it was before 
   assert.equal(attemptRow(h2, id2).status, 'completed');
   assert.equal(count(h2, 'SELECT COUNT(*) AS n FROM media_attempt_fallbacks'), 0);
   assert.equal(h2.sent.length, 1);
+});
+
+// ---------------------------------------------------------------- shared admission (audit 2026-12-09)
+// Media used to check only the local SQLite caps, so a workspace past its shared quota could still
+// queue paid media. Now it reserves on the same quota as text before anything is queued.
+
+function fakeAdmission(refuse?: SharedAdmissionError) {
+  const reserved: number[] = [];
+  const settled: number[] = [];
+  const admission: AiAttemptAdmission = {
+    async reserve(usd) {
+      if (refuse) throw refuse;
+      reserved.push(usd as number);
+      return { async settle(actual) { settled.push(actual as number); } };
+    },
+  };
+  return { admission, reserved, settled };
+}
+
+test('shared admission: a queued media request reserves its price on the workspace quota', async () => {
+  const h = harness();
+  const quota = fakeAdmission();
+  const created = await h.jobs.create(caller, body(), { idempotencyKey: 'shared-key-0001', admission: quota.admission });
+  assert.equal(created.status, 202);
+  assert.deepEqual(quota.reserved, [0.04]);
+  assert.deepEqual(quota.settled, [0.04]);
+  assert.equal(h.sent.length, 1);
+  // A replay of the same request reserves nothing more.
+  const again = await h.jobs.create(caller, body(), { idempotencyKey: 'shared-key-0001', admission: quota.admission });
+  assert.equal(again.status, 200);
+  assert.deepEqual(quota.reserved, [0.04]);
+});
+
+test('shared admission: an exhausted workspace quota queues nothing', async () => {
+  const h = harness();
+  const quota = fakeAdmission(new SharedAdmissionError(429, 'shared_quota_exhausted'));
+  const refused = await h.jobs.create(caller, body(), { admission: quota.admission });
+  assert.equal(refused.status, 429);
+  assert.equal((refused.body as { error: string }).error, 'budget_exceeded');
+  assert.equal((h.store.db.prepare('SELECT COUNT(*) AS n FROM media_requests').get() as { n: number }).n, 0);
+  assert.equal(h.sent.length, 0);
+  const down = await h.jobs.create(caller, body(), { admission: fakeAdmission(new SharedAdmissionError(503, 'shared_admission_unavailable')).admission });
+  assert.equal(down.status, 503);
+  assert.equal(h.sent.length, 0);
+});
+
+test('shared admission: a request refused locally settles its shared reservation at 0', async () => {
+  const h = harness({ AI_GATEWAY_MEDIA_MAX_ACTIVE_PER_SUBJECT: '1' });
+  const quota = fakeAdmission();
+  assert.equal((await h.jobs.create(caller, body(), { admission: quota.admission })).status, 202);
+  const second = await h.jobs.create(caller, body({ prompt: 'another prompt' }), { admission: quota.admission });
+  assert.equal(second.status, 429);
+  assert.deepEqual(quota.settled, [0.04, 0]);
 });
