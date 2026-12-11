@@ -1,7 +1,7 @@
 import { chmodSync, linkSync, lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { assertTelemetrySchema, loadTelemetryMigration, openTelemetryStore } from './store.js';
+import { assertTelemetrySchema, loadTelemetryMigration, openTelemetryStore, reconcileTextReservation } from './store.js';
 
 export class LedgerCommandError extends Error {}
 
@@ -50,17 +50,33 @@ function copyLedger(source: string, destination: string) {
   });
 }
 
-export function runLedgerCommand(args: string[], env: NodeJS.ProcessEnv): 'init' | 'backup' | 'restore' {
+export function runLedgerCommand(args: string[], env: NodeJS.ProcessEnv): 'init' | 'backup' | 'restore' | 'reconcile-text' {
   const db = env.AI_GATEWAY_DB_PATH?.trim();
   if (!db || db === ':memory:') throw new LedgerCommandError('Set AI_GATEWAY_DB_PATH to a ledger file');
   const path = resolve(db);
-  const [operation, operand] = args;
+  const [operation, operand, cost] = args;
   if (operation === 'init' && args.length === 1) {
     publishLedger(path, (staged) => openTelemetryStore(staged, loadTelemetryMigration(env)).close());
     return operation;
   }
+  if (operation === 'reconcile-text') {
+    const amount = Number(cost);
+    if (args.length !== 3 || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(operand ?? '')
+        || !/^\d+(?:\.\d+)?$/.test(cost ?? '') || !Number.isFinite(amount)) {
+      throw new LedgerCommandError('Usage: ledger reconcile-text <reservation-id> <verified-cost-usd>');
+    }
+    const store = openTelemetryStore(path, loadTelemetryMigration(env), { requireExisting: true });
+    try {
+      if (!reconcileTextReservation(store.db, operand, amount)) {
+        throw new LedgerCommandError('No outstanding text reservation matches that ID');
+      }
+      return operation;
+    } finally {
+      store.close();
+    }
+  }
   if (args.length !== 2 || !operand || operand === ':memory:' || (operation !== 'backup' && operation !== 'restore')) {
-    throw new LedgerCommandError('Usage: ledger init | ledger backup <file> | ledger restore <file>');
+    throw new LedgerCommandError('Usage: ledger init | ledger backup <file> | ledger restore <file> | ledger reconcile-text <reservation-id> <verified-cost-usd>');
   }
   const snapshot = resolve(operand);
   if (operation === 'backup') copyLedger(path, snapshot);

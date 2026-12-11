@@ -23,7 +23,7 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, subjectModelsConfigError, fallbackProviderConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
-import { AiBudgetError, createAiBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
+import { AiBudgetError, createAiBudgetGuard, createAiDurableBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import { createScopedTokenAuthenticator, type AuthResult } from '../auth.js';
 import { decideMediaRoute, MediaRouteError, parseMediaRouteInput } from '../media_router.js';
@@ -388,8 +388,11 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
         return sendError(res, 503, 'AI monthly budget is not configured', 'budget_not_configured');
       }
       let budgetGuard;
+      let durableBudgetGuard;
       try {
-        budgetGuard = createAiBudgetGuard(store.db, env, { subject, workspace: result.workspace });
+        const caller = { subject, workspace: result.workspace };
+        if (shared) budgetGuard = createAiBudgetGuard(store.db, env, caller);
+        else durableBudgetGuard = createAiDurableBudgetGuard(store.db, env, caller);
       } catch (error) {
         if (error instanceof AiBudgetError) {
           captureError(error);
@@ -404,8 +407,9 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
           // A probe tests the gateway's own fallback, never a subject's dedicated model (SPEC-004 has no fallback).
           modelSubject: probe ? undefined : privateRouteSubject(result),
           budgetGuard,
+          durableBudgetGuard,
           attemptAdmission: shared?.forCaller(result.authorization!),
-          recordTelemetry: (event) => store.record(withSubject(event, subject, result.workspace)),
+          recordTelemetry: (event, reservationId) => store.record(withSubject(event, subject, result.workspace), reservationId),
           fallbackProbe: probe,
           mode,
         });

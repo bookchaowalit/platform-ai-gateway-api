@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { SignJWT, createLocalJWKSet, exportJWK, type JWTVerifyGetKey } from 'jose';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -421,6 +423,106 @@ test('generation fails closed without a monthly budget unless explicitly waived'
   } finally {
     await gateway.stop();
     await close(upstream.server);
+  }
+});
+
+test('a second SQLite connection observes charges reserved before the first provider responds', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-text-budget-'));
+  const path = join(dir, 'shared.sqlite');
+  let providerEntered!: () => void;
+  let allowResponse!: () => void;
+  const entered = new Promise<void>((resolve) => { providerEntered = resolve; });
+  const proceed = new Promise<void>((resolve) => { allowResponse = resolve; });
+  let calls = 0;
+  const upstream = await startUpstream(async (body, res) => {
+    if (++calls === 1) {
+      providerEntered();
+      await proceed;
+    }
+    json(res, 200, okCompletion(body.model));
+  });
+  const env = gatewayEnv(upstream.url, {
+    AI_GATEWAY_MONTHLY_BUDGET_USD: '0.2',
+    AI_GATEWAY_INPUT_USD_PER_1K: '0.00001',
+    AI_GATEWAY_OUTPUT_USD_PER_1K: '1',
+  });
+  const first = await startGateway(env, path);
+  const second = await startGateway(env, path);
+  const initial = post(first.url, GENERATE_TOKEN, baseRequest);
+  try {
+    await Promise.race([entered, initial.then((response) => {
+      assert.fail(`First request ended with ${response.status} before reaching the provider`);
+    })]);
+    const denied = await post(second.url, GENERATE_TOKEN, baseRequest);
+    assert.equal(denied.status, 429);
+    assert.equal(calls, 1);
+    allowResponse();
+    assert.equal((await initial).status, 200);
+    const afterSettlement = await post(second.url, GENERATE_TOKEN, baseRequest);
+    assert.equal(afterSettlement.status, 200);
+    assert.equal(calls, 2);
+  } finally {
+    allowResponse();
+    await initial.catch(() => undefined);
+    await first.stop();
+    await second.stop();
+    await close(upstream.server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a provider attempt still counts against the budget after the gateway is killed', { timeout: 15_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-crash-budget-'));
+  const path = join(dir, 'shared.sqlite');
+  let providerEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { providerEntered = resolve; });
+  let calls = 0;
+  const upstream = await startUpstream((body, res) => {
+    if (++calls === 1) providerEntered();
+    else json(res, 200, okCompletion(body.model));
+  });
+  const env = gatewayEnv(upstream.url, {
+    AI_GATEWAY_MONTHLY_BUDGET_USD: '0.2',
+    AI_GATEWAY_INPUT_USD_PER_1K: '0.00001',
+    AI_GATEWAY_OUTPUT_USD_PER_1K: '1',
+  });
+  openTelemetryStore(path, loadTelemetryMigration({})).close();
+  const probe = createServer();
+  const url = await listen(probe);
+  await close(probe);
+  const child = spawn(process.execPath, ['--no-warnings', '--import', 'tsx', 'api/ai-gateway-service/main.ts'], {
+    env: { ...env, AI_GATEWAY_DB_PATH: path, AI_GATEWAY_BIND_HOST: '127.0.0.1', PORT: new URL(url).port },
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const stopped = once(child, 'exit');
+  let restarted: Harness | undefined;
+  try {
+    const started = await Promise.race([
+      once(child.stdout, 'data').then(([chunk]) => String(chunk)),
+      stopped.then(([code]) => `terminated with ${code}`),
+    ]);
+    assert.match(started, /"event":"ai_gateway.started"/);
+    const interrupted = post(url, GENERATE_TOKEN, baseRequest).then((response) => response.status, () => null);
+    await Promise.race([entered, interrupted.then((status) => {
+      assert.fail(`The first request ended with ${status} before reaching the provider`);
+    })]);
+    child.kill('SIGKILL');
+    await stopped;
+    assert.equal(await interrupted, null);
+
+    restarted = await startGateway(env, path);
+    const status = await fetch(`${restarted.url}/api/ai/status`, { headers: { Authorization: `Bearer ${READ_TOKEN}` } });
+    const budget = (await status.json().then(asAny)).budget;
+    assert.ok(budget.active_reserved_usd >= 0.128 && budget.active_reserved_usd < 0.2);
+    assert.equal(budget.spent_usd, 0);
+    assert.equal((await post(restarted.url, GENERATE_TOKEN, baseRequest)).status, 429);
+    assert.equal(calls, 1);
+  } finally {
+    child.kill('SIGKILL');
+    await stopped;
+    await restarted?.stop();
+    await close(upstream.server);
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
