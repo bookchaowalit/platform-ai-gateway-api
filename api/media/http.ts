@@ -17,10 +17,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import type { WorkspaceAuthResult } from '../workspace_auth.js';
 import type { AiTelemetryEvent } from '../ai_gateway.js';
+import type { GatewayFacts } from '../ai_capabilities.js';
 import type { AiAttemptAdmission } from '../ai_shared_admission.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { parsePayloadKeys, type SignedQueueMessage } from './crypto.js';
-import { createMediaJobs, effectiveMaxPromptChars, type MediaCaller, type MediaJobs, type MediaResult } from './jobs.js';
+import { createMediaJobs, effectiveMaxPromptChars, readMediaSubjectModels, type MediaCaller, type MediaJobs, type MediaResult } from './jobs.js';
 import { r2SignerFromEnv } from './r2.js';
 import { validateMediaGenerationRegistry, type MediaGenerationRegistry } from './registry.js';
 import defaultRegistryJson from '../../platform/media-generation-routing.json' with { type: 'json' };
@@ -52,6 +53,7 @@ export interface MediaHttpDeps {
 export interface MediaHttp {
   handle(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<boolean>;
   status(result: WorkspaceAuthResult): Record<string, unknown>;
+  facts(result: WorkspaceAuthResult): GatewayFacts['media'];
   jobs: MediaJobs;
   /** Starts the housekeeping timer (0 disables). Returns a stop function. */
   startHousekeeping(intervalMs: number): () => void;
@@ -213,22 +215,43 @@ export function createMediaHttp(deps: MediaHttpDeps): MediaHttp {
     }
   }
 
+  /** The providers switched on, and the model allow-list of this caller (undefined = all; a bad list = none). */
+  function catalogAccess(result: WorkspaceAuthResult): { providers: Set<string>; allowed: string[] | undefined } {
+    const providers = new Set((env.AI_GATEWAY_MEDIA_PROVIDERS || '').split(',').map((p) => p.trim()).filter(Boolean));
+    const callerKey = result.workspace ? `${result.workspace}:${result.subject}` : String(result.subject ?? '');
+    const lists = readMediaSubjectModels(env);
+    if (lists === 'invalid') return { providers, allowed: [] };
+    return { providers, allowed: lists && Object.hasOwn(lists, callerKey) ? lists[callerKey] : undefined };
+  }
+
+  /** SPEC-007: what the capability registry needs to know about media routes for this caller. */
+  function facts(result: WorkspaceAuthResult): GatewayFacts['media'] {
+    if (validateMediaGenerationRegistry(registry).problems.length) return { configured: false, models: [] };
+    const { providers, allowed } = catalogAccess(result);
+    return {
+      configured: problems().length === 0,
+      models: Object.entries(registry.models).map(([id, m]) => {
+        const prices = Object.values(m.pricing.usd);
+        const taken = registry.providers[m.provider]?.privacy_classes ?? [];
+        return {
+          id, kind: m.kind, provider: m.provider, provider_model: m.provider_model, enabled: m.enabled,
+          provider_on: providers.has(m.provider) && (allowed === undefined || allowed.includes(id)),
+          // As routeMediaGeneration: twice the price is reserved when the provider reports the cost.
+          max_usd: prices.length ? Math.max(...prices) * (m.pricing.cost_source === 'provider' ? 2 : 1) : null,
+          max_n: m.capabilities.max_n ?? 1, seconds: m.capabilities.seconds ?? [],
+          privacy_classes: registry.policy.external_privacy_classes.filter((c) => taken.includes(c)),
+        };
+      }),
+    };
+  }
+
   async function handleModels(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const result = await deps.authenticate(req, 'api:read');
     if (!result.authorized || !ACCEPTED_METHODS.has(result.method)) return deps.authFailure(res, result.authorized ? { ...result, authorized: false, status: 401 } : result);
     const release = limited(res, reads, result.workspace ? `${result.workspace}:${result.subject}` : String(result.subject ?? 'anonymous'));
     if (!release) return;
     try {
-      const providers = new Set((env.AI_GATEWAY_MEDIA_PROVIDERS || '').split(',').map((p) => p.trim()).filter(Boolean));
-      const callerKey = result.workspace ? `${result.workspace}:${result.subject}` : String(result.subject ?? '');
-      let allowed: string[] | undefined;
-      try {
-        const parsedAllow = JSON.parse(env.AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON || '{}') as Record<string, unknown>;
-        const entry = Object.hasOwn(parsedAllow, callerKey) ? parsedAllow[callerKey] : undefined;
-        allowed = Array.isArray(entry) ? entry.filter((m): m is string => typeof m === 'string') : undefined;
-      } catch {
-        allowed = [];
-      }
+      const { providers, allowed } = catalogAccess(result);
       const valid = validateMediaGenerationRegistry(registry).problems.length === 0;
       const models = valid ? Object.entries(registry.models).filter(([, m]) => m.enabled).map(([id, m]) => ({
         id,
@@ -332,5 +355,5 @@ export function createMediaHttp(deps: MediaHttpDeps): MediaHttp {
     return () => clearInterval(timer);
   }
 
-  return { handle, status, jobs, startHousekeeping };
+  return { handle, status, facts, jobs, startHousekeeping };
 }

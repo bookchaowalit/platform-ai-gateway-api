@@ -9,6 +9,8 @@
 | GET | `/api/ai/status` | `api:read` (หรือ `api:write`; `*` ใช้ไม่ได้เพราะ `SCOPE_PATTERN` ใน `api/auth.ts` ปฏิเสธตอน parse) | contract, models, fallback_models, limits, `budget`, `rate_limit`, `service` | ไม่เรียก provider ไม่เปิด key |
 | POST | `/api/ai/generate` | `ai:generate` | content + usage; error `{contract, error, code}` | body ≤ 1 MiB (`AI_GATEWAY_MAX_BODY_BYTES` สูงสุด 4 MiB); headers `X-RateLimit-*`, `Retry-After` |
 | POST | `/api/media/route` | `ai:generate` | `solo-empire.media-route-decision.v1` | metadata only |
+| GET | `/api/ai/capabilities` | `api:read` | `solo-empire.ai-capabilities.v1`: งาน AI ทุกประเภท ตัวเลือก สถานะ ราคา | ไม่เรียก provider |
+| POST | `/api/ai/capabilities/plan` | `api:read` | เลือกตัวเลือกหนึ่งตาม `policy` และ `max_usd` | metadata only ไม่จองงบ ไม่รันงาน |
 | other | any | — | 404 `not_found` / 405 + `Allow` | |
 
 error `code` ที่ generate คืน: `unauthorized`, `insufficient_scope`, `unsupported_media_type`, `body_too_large`, `invalid_json`, `workspace_override_denied`, `rate_limited`, `concurrency_limited`, `configuration_error`, `budget_not_configured`, `budget_unavailable`, `monthly_budget_exceeded`, `not_configured`, `provider_<class>` (เช่น `provider_timeout`, `provider_auth`), `invalid_request`, `privacy_class_denied`, `gateway_error`, shared: `shared_quota_exhausted`, `shared_admission_unavailable` ฯลฯ

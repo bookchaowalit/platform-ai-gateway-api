@@ -8,6 +8,8 @@
  *        workspace-jwt auth profile): one fixed short request straight to the configured fallback
  *        (budgeted and recorded); answers a content-free summary
  *   POST /api/ai/generate  scope ai:generate
+ *   GET  /api/ai/capabilities       scope api:read (SPEC-007: what each AI task can run on)
+ *   POST /api/ai/capabilities/plan  scope api:read (picks an option; runs and spends nothing)
  *   POST /api/media/route  scope ai:generate (metadata-only transcription routing)
  *   /api/ai/media/*, /internal/media/*  SPEC-003 image/video generation (api/media/http.ts)
  *
@@ -22,12 +24,15 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, subjectModelsConfigError, fallbackProviderConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
-import { AiBudgetError, createAiBudgetGuard, createAiDurableBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
+import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, readSubjectModels, subjectModelsConfigError, fallbackProviderConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
+import { AiBudgetError, checkMediaBudget, createAiBudgetGuard, createAiDurableBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import { createScopedTokenAuthenticator, type AuthResult } from '../auth.js';
 import { decideMediaRoute, MediaRouteError, parseMediaRouteInput } from '../media_router.js';
 import { readAnswerConfig } from '../ai_answer.js';
+import {
+  CapabilityError, capabilitySnapshot, DEFAULT_CAPABILITY_REGISTRY, parseCapabilityPlan, planCapability, validateCapabilityRegistry, type GatewayFacts,
+} from '../ai_capabilities.js';
 import { captureError } from './sentry.js';
 import { fallbackActivity, type TelemetryStore } from './store.js';
 import { createWorkspaceJwtAuthenticator, type WorkspaceAuthResult } from '../workspace_auth.js';
@@ -504,6 +509,12 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
       });
     }
 
+    if (path === '/api/ai/capabilities' || path === '/api/ai/capabilities/plan') {
+      const allow = path.endsWith('/plan') ? 'POST' : 'GET';
+      if (method !== allow) return sendError(res, 405, 'Method Not Allowed', 'method_not_allowed', { Allow: allow });
+      return handleCapabilities(req, res, allow === 'POST');
+    }
+
     if (path === '/api/ai/fallback-probe') {
       if (method !== 'POST') return sendError(res, 405, 'Method Not Allowed', 'method_not_allowed', { Allow: 'POST' });
       return handleGenerate(req, res, true);
@@ -528,6 +539,76 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     }
 
     return sendError(res, 404, 'Not Found', 'not_found');
+  }
+
+  /** SPEC-004: the rates of the models this caller has of its own, by profile. */
+  function ownRates(subject: string | undefined): GatewayFacts['text']['own_rates'] {
+    const own = subject ? readSubjectModels(env).get(subject) : undefined;
+    return Object.fromEntries(Object.entries(own ?? {}).map(([profile, m]) => [profile, { input: m.inputRatePer1k, output: m.outputRatePer1k }]));
+  }
+
+  /** Dollars left this month for a paid text route; 0 when the budget is unset, unreadable or used up. */
+  function gatewayBudgetUsd(): number {
+    try {
+      const budget = getAiBudgetStatus(store.db, env);
+      return budget.decision === 'allow' && typeof budget.remaining_usd === 'number' ? Math.max(0, budget.remaining_usd) : 0;
+    } catch (error) {
+      captureError(error);
+      return 0;
+    }
+  }
+
+  async function handleCapabilities(req: IncomingMessage, res: ServerResponse, plan: boolean): Promise<void> {
+    const result: WorkspaceAuthResult = await auth.authenticate(req, 'api:read');
+    if (!result.authorized || !['scoped', 'workspace-jwt', 'identity-jwt'].includes(result.method) || !result.subject) {
+      return authFailure(res, result.authorized ? { ...result, authorized: false, status: 401 } : result);
+    }
+    if (validateCapabilityRegistry(DEFAULT_CAPABILITY_REGISTRY).length) return sendError(res, 503, 'Capability registry is invalid', 'registry_invalid');
+    const text = getAiGatewayStatus(env, privateRouteSubject(result));
+    const facts: GatewayFacts = {
+      env,
+      text: {
+        configured: text.configured,
+        provider: text.provider ?? 'unset',
+        models: text.models,
+        default_token_budget: text.limits.default_token_budget,
+        max_output_tokens: text.limits.max_output_tokens,
+        own_rates: ownRates(privateRouteSubject(result)),
+        fallback_models: text.fallback_models,
+      },
+      media: media.facts(result),
+    };
+    if (!plan) return sendJson(res, 200, capabilitySnapshot(facts));
+    let body: unknown;
+    try {
+      body = await readJsonBody(req, maxBodyBytes);
+    } catch (error) {
+      const httpError = error instanceof HttpError ? error : new HttpError(400, 'Request body could not be read', 'invalid_body');
+      return sendError(res, httpError.status, httpError.message, httpError.code, httpError.status === 413 || httpError.status === 415 ? { Connection: 'close' } : {});
+    }
+    try {
+      const input = parseCapabilityPlan(body);
+      const decision = planCapability(input, facts, {
+        scopes: result.scopes ?? [],
+        // Every route needs the overall budget; media has its own cap on top.
+        affords: (kind, usd) => gatewayBudgetUsd() > 0 && usd <= gatewayBudgetUsd() && (kind === 'text'
+          || checkMediaBudget(store.db, env, { subject: String(result.subject), workspace: result.workspace }, usd).ok),
+      });
+      const selected = decision.selected as { option: string; estimated_usd: number } | null;
+      log({
+        ts: new Date().toISOString(),
+        event: 'capability.planned',
+        subject: result.subject,
+        task: input.task,
+        policy: input.policy,
+        option: selected?.option ?? null,
+        estimated_usd: selected?.estimated_usd ?? null,
+      });
+      return sendJson(res, 200, decision);
+    } catch (error) {
+      if (error instanceof CapabilityError) return sendError(res, 400, error.message, error.code);
+      throw error;
+    }
   }
 
   async function handleMediaRoute(req: IncomingMessage, res: ServerResponse): Promise<void> {

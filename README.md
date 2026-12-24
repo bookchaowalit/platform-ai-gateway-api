@@ -268,3 +268,11 @@ The default production behavior remains unchanged. Explicit workspace JWT and
 shared rate/budget admission are available for staged multi-replica verification.
 See [configuration, durable-charge semantics and release gates](docs/shared-admission.md).
 This code has not activated a new issuer, admission service or production replica.
+
+## Capability registry (SPEC-007)
+
+`GET /api/ai/capabilities` lists every AI task (text, vision, image, video, speech, sound, 3D and more), what it can run
+on (this gateway, the owner's GPU machine, a paid outside provider) and the real state of each option.
+`POST /api/ai/capabilities/plan` picks one by policy (`local_only`, `economy`, `balanced`, `premium`, `custom`). Both need
+`api:read` and neither calls a provider or spends money. Paid options are off until `AI_CAPABILITY_EXTERNAL_PROVIDERS`
+names the provider and the request allows an amount in `max_usd`. Details: `specs/007-capability-registry/spec.md`.
