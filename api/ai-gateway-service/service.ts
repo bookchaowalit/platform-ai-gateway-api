@@ -24,8 +24,8 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, subjectModelsConfigError, fallbackProviderConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
-import { AiBudgetError, createAiBudgetGuard, createAiDurableBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
+import { AI_GATEWAY_CONTRACT, AiGatewayError, generateAi, getAiGatewayStatus, readSubjectModels, subjectModelsConfigError, fallbackProviderConfigError, type AiTelemetryEvent } from '../ai_gateway.js';
+import { AiBudgetError, checkMediaBudget, createAiBudgetGuard, createAiDurableBudgetGuard, getAiBudgetStatus, subjectBudgetConfigError } from '../ai_budget.js';
 import { aiRateLimitHeaders, createAiRateLimiter, type AiRateLimiter } from '../ai_rate_limit.js';
 import { createScopedTokenAuthenticator, type AuthResult } from '../auth.js';
 import { decideMediaRoute, MediaRouteError, parseMediaRouteInput } from '../media_router.js';
@@ -541,7 +541,13 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     return sendError(res, 404, 'Not Found', 'not_found');
   }
 
-  /** Dollars left this month for a paid gateway route; 0 when the budget is unset, unreadable or used up. */
+  /** SPEC-004: the rates of the models this caller has of its own, by profile. */
+  function ownRates(subject: string | undefined): GatewayFacts['text']['own_rates'] {
+    const own = subject ? readSubjectModels(env).get(subject) : undefined;
+    return Object.fromEntries(Object.entries(own ?? {}).map(([profile, m]) => [profile, { input: m.inputRatePer1k, output: m.outputRatePer1k }]));
+  }
+
+  /** Dollars left this month for a paid text route; 0 when the budget is unset, unreadable or used up. */
   function gatewayBudgetUsd(): number {
     try {
       const budget = getAiBudgetStatus(store.db, env);
@@ -566,7 +572,7 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
         provider: text.provider ?? 'unset',
         models: text.models,
         default_token_budget: text.limits.default_token_budget,
-        own_models: text.capabilities.subject_models > 0,
+        own_rates: ownRates(privateRouteSubject(result)),
       },
       media: media.facts(result),
     };
@@ -580,7 +586,12 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
     }
     try {
       const input = parseCapabilityPlan(body);
-      const decision = planCapability(input, facts, { scopes: result.scopes ?? [], gatewayBudgetUsd: gatewayBudgetUsd() });
+      const decision = planCapability(input, facts, {
+        scopes: result.scopes ?? [],
+        affords: (kind, usd) => (kind === 'text'
+          ? gatewayBudgetUsd() > 0 && usd <= gatewayBudgetUsd()
+          : checkMediaBudget(store.db, env, { subject: String(result.subject), workspace: result.workspace }, usd).ok),
+      });
       const selected = decision.selected as { option: string; estimated_usd: number } | null;
       log({
         ts: new Date().toISOString(),

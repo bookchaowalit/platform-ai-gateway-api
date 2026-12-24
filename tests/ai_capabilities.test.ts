@@ -16,12 +16,12 @@ import { loadTelemetryMigration, openTelemetryStore } from '../api/ai-gateway-se
 const asAny = (value: unknown): any => value;
 const TASKS = Object.keys(DEFAULT_CAPABILITY_REGISTRY.tasks);
 const ALL_LOCAL = TASKS.flatMap((t) => Object.entries(DEFAULT_CAPABILITY_REGISTRY.tasks[t].options).filter(([, o]) => o.executor === 'local').map(([id]) => id));
-const FULL: CapabilityCaller = { scopes: ['ai:generate', 'ai:image', 'ai:video'], gatewayBudgetUsd: 5 };
+const FULL: CapabilityCaller = { scopes: ['ai:generate', 'ai:image', 'ai:video'], affords: (_kind, usd) => usd <= 5 };
 
 function facts(env: NodeJS.ProcessEnv = {}, media: GatewayFacts['media']['models'] = []): GatewayFacts {
   return {
     env: { AI_GATEWAY_INPUT_USD_PER_1K: '0.001', AI_GATEWAY_OUTPUT_USD_PER_1K: '0.002', ...env },
-    text: { configured: true, provider: 'openai', models: { fast: 'm', balanced: 'm', quality: 'm' }, default_token_budget: 4000, own_models: false },
+    text: { configured: true, provider: 'openai', models: { fast: 'gpt-6-luna', balanced: 'gpt-6-luna', quality: 'gpt-6-luna' }, default_token_budget: 4000, own_rates: {} },
     media: { configured: true, models: media },
   };
 }
@@ -33,10 +33,10 @@ test('SPEC-007 AC-01 the shipped registry is valid and a broken one names the en
   assert.deepEqual(validateCapabilityRegistry(DEFAULT_CAPABILITY_REGISTRY), []);
   const broken = structuredClone(DEFAULT_CAPABILITY_REGISTRY);
   delete broken.tasks.lip_sync.options['fal-latentsync'].price;
-  broken.tasks.vision.options['local-qwen3-vl'].quality = 9;
+  broken.tasks.post_caption.options['local-qwen3-posttext'].quality = 9;
   asAny(broken.tasks.rig_3d.options['local-unirig']).price = { unit: 'run', usd: 1, source: 'x' };
   const problems = validateCapabilityRegistry(broken).join('\n');
-  for (const id of ['fal-latentsync', 'local-qwen3-vl', 'local-unirig']) assert.match(problems, new RegExp(id));
+  for (const id of ['fal-latentsync', 'local-qwen3-posttext', 'local-unirig']) assert.match(problems, new RegExp(id));
   assert.deepEqual(validateCapabilityRegistry(null), ['registry is malformed']);
 });
 
@@ -68,7 +68,7 @@ for (const task of TASKS) {
 
   test(`SPEC-007 AC-04 ${task}: each paid option needs its provider on, money and public data`, () => {
     for (const [id, option] of Object.entries(DEFAULT_CAPABILITY_REGISTRY.tasks[task].options).filter(([, o]) => o.executor === 'external')) {
-      const ask = { task, policy: 'custom', option: id, units: 1, max_usd: 5, privacy_class: 'internal' };
+      const ask = { task, policy: 'custom', option: id, estimate_usd: 0.3, max_usd: 5, privacy_class: 'internal' };
       const on = facts({ AI_CAPABILITY_EXTERNAL_PROVIDERS: ` ${option.provider} ` });
       assert.equal(plan(ask, on).selected.option, id);
       assert.equal(reason(plan(ask), id), 'disabled');
@@ -109,19 +109,23 @@ test('SPEC-007 AC-07 gateway routes need the scope, the budget and a known price
   assert.equal(plan(ask, f).selected.option, 'gateway-openai-image');
   assert.equal(plan(ask, f).selected.endpoint, '/api/ai/media/requests');
   assert.equal(reason(plan(ask, f, { ...FULL, scopes: ['api:read'] }), 'gateway-openai-image'), 'scope');
-  assert.equal(reason(plan(ask, f, { ...FULL, gatewayBudgetUsd: 0 }), 'gateway-openai-image'), 'budget');
-  assert.equal(reason(plan({ ...ask, units: 4, max_usd: 5 }, f, { ...FULL, gatewayBudgetUsd: 0.5 }), 'gateway-openai-image'), 'budget');
+  assert.equal(reason(plan(ask, f, { ...FULL, affords: () => false }), 'gateway-openai-image'), 'budget');
+  assert.equal(reason(plan({ ...ask, units: 4, max_usd: 5 }, f, { ...FULL, affords: (kind, usd) => kind === 'media' && usd <= 0.5 }), 'gateway-openai-image'), 'budget');
   assert.equal(reason(plan(ask, facts({}, [{ ...IMAGE, max_usd: asAny(null) }])), 'gateway-openai-image'), 'no_price');
   assert.equal(reason(plan(ask, facts({}, [{ ...IMAGE, provider_on: false }])), 'gateway-openai-image'), 'disabled');
 
-  const text = { task: 'text_generation', policy: 'balanced', max_usd: 0.05, privacy_class: 'internal' };
-  assert.equal(plan(text).selected.estimated_usd, 0.008);
-  // The dearer fallback provider is what the estimate counts.
-  assert.equal(plan(text, facts({ AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: '0.01' })).selected.estimated_usd, 0.04);
+  const text = { task: 'text_generation', policy: 'balanced', max_usd: 1, privacy_class: 'internal' };
+  // A limit of 4000: up to 48000 bytes in and 4000 out.
+  assert.equal(plan(text).selected.estimated_usd, 0.056);
+  // A first try that failed can be billed too, so the fallback comes on top.
+  assert.equal(plan(text, facts({ AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K: '0.001', AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: '0.01' })).selected.estimated_usd, 0.144);
   assert.equal(reason(plan(text, facts({ AI_GATEWAY_INPUT_USD_PER_1K: '' })), 'gateway-text-quality'), 'no_price');
   const own = facts();
-  own.text.own_models = true;
-  assert.equal(reason(plan(text, own), 'gateway-text-quality'), 'no_price');
+  own.text.models.quality = 'big';
+  own.text.own_rates = { quality: { input: 0.01, output: 0.01 } };
+  assert.equal(plan(text, own).selected.option, 'gateway-text-balanced');
+  assert.equal(plan(text, own).selected.estimated_usd, 0.056);
+  assert.equal(plan({ ...text, policy: 'premium' }, own).selected.estimated_usd, 0.52);
 });
 
 test('SPEC-007 AC-08 commercial work skips a licence that is not clear', () => {
@@ -137,10 +141,43 @@ test('SPEC-007 AC-09 music is listed and never planned; unsupported tasks say so
 
 test('SPEC-007 AC-10 malformed plans are refused', () => {
   for (const body of [null, [], {}, { task: 'nope' }, { task: 'constructor' }, { task: 'vision', extra: 1 }, { task: 'vision', policy: 'custom' },
-    { task: 'vision', option: 'local-qwen3-vl' }, { task: 'vision', units: 0 }, { task: 'vision', units: '1' }, { task: 'vision', max_usd: -1 },
+    { task: 'model_3d', option: 'local-triposr' }, { task: 'model_3d', estimate_usd: 1 }, { task: 'model_3d', policy: 'custom', option: 'local-triposr', estimate_usd: 0 }, { task: 'vision', units: 0 }, { task: 'vision', units: '1' }, { task: 'vision', max_usd: -1 },
     { task: 'vision', max_usd: 101 }, { task: 'vision', privacy_class: 'x' }, { task: 'vision', installed: 'a' }, { task: 'vision', commercial: 'yes' }]) {
     assert.throws(() => parseCapabilityPlan(body), JSON.stringify(body));
   }
+});
+
+test('SPEC-007 AC-12 a price that depends on size needs the caller to count it', () => {
+  const f = facts({ AI_CAPABILITY_EXTERNAL_PROVIDERS: 'fal' });
+  const ask = { task: 'background_removal', policy: 'custom', option: 'fal-ben-v2', units: 8, max_usd: 0.5, privacy_class: 'public' };
+  assert.equal(reason(plan(ask, f), 'fal-ben-v2'), 'no_price');
+  assert.equal(reason(plan({ ...ask, estimate_usd: 1 }, f), 'fal-ben-v2'), 'over_max_usd');
+  assert.equal(plan({ ...ask, estimate_usd: 0.4 }, f).selected.estimated_usd, 0.4);
+  // The provider's minimum still counts, and our own routes keep their price card.
+  assert.equal(plan({ ...ask, task: 'lip_sync', option: 'fal-latentsync', estimate_usd: 0.01 }, f).selected.estimated_usd, 0.2);
+  assert.equal(plan({ ...ask, task: 'image_generation', option: 'gateway-openai-image', units: 1, estimate_usd: 0.01 }, facts({}, [IMAGE])).selected.estimated_usd, 0.21);
+});
+
+test('SPEC-007 AC-13 only amounts the tool can make are planned', () => {
+  const f = facts({ AI_CAPABILITY_EXTERNAL_PROVIDERS: 'fal' }, [IMAGE]);
+  const ask = { policy: 'premium', max_usd: 5, privacy_class: 'public' };
+  assert.equal(reason(plan({ ...ask, task: 'image_to_video', units: 1 }, f), 'fal-kling-25-turbo'), 'units');
+  assert.equal(plan({ ...ask, task: 'image_to_video', units: 10 }, f).selected.option, 'fal-kling-25-turbo');
+  assert.equal(reason(plan({ ...ask, task: 'image_generation', units: 1.5 }, f), 'gateway-openai-image'), 'units');
+});
+
+test('SPEC-007 AC-14 an option fits its task and says how to run it', () => {
+  const f = facts({ AI_CAPABILITY_EXTERNAL_PROVIDERS: 'fal' });
+  const ask = { policy: 'custom', estimate_usd: 0.5, max_usd: 5, privacy_class: 'public' };
+  assert.deepEqual(plan({ ...ask, task: 'lip_sync', option: 'fal-sync-2' }, f).selected.settings, { MODEL: 'sync' });
+  const ids = (task: string, g = f) => capabilityOptions(task, g).map((o) => o.id);
+  assert.ok(!ids('sound_effects').includes('fal-mmaudio')); // it needs a video
+  assert.deepEqual(ids('video_sound'), ['fal-mmaudio']);
+  assert.deepEqual(ids('vision'), ['gateway-vision-quality']);
+  const textOnly = facts();
+  textOnly.text.models = { fast: 'words-only', balanced: 'words-only', quality: 'words-only' };
+  assert.deepEqual(ids('vision', textOnly), []);
+  assert.deepEqual(ids('text_generation', textOnly), ['gateway-text-quality']);
 });
 
 test('SPEC-007 a minimum charge counts for a short job', () => {

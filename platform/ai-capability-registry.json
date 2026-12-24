@@ -1,31 +1,25 @@
 {
   "schema_version": "solo-empire.ai-capability-registry.v1",
   "updated_at": "2026-12-25",
-  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at.",
+  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at. settings are the exact settings the tool needs to run that model. varies marks a price that depends on size, frames or steps: it is planned only with the caller's own estimate_usd. vision_models are the gateway text models known to take images.",
   "tasks": {
     "text_generation": {
       "label": "Text and structured output",
       "gateway": "text",
-      "options": {
-        "local-qwen3": {
-          "executor": "local",
-          "provider": "prod-wsl",
-          "model": "Qwen3",
-          "tool": "posttext",
-          "quality": 2,
-          "licence": "Apache-2.0",
-          "commercial_use": "yes"
-        }
-      }
+      "options": {}
     },
     "vision": {
       "label": "Image understanding",
       "gateway": "text",
+      "options": {}
+    },
+    "post_caption": {
+      "label": "Post text for a picture or video",
       "options": {
-        "local-qwen3-vl": {
+        "local-qwen3-posttext": {
           "executor": "local",
           "provider": "prod-wsl",
-          "model": "Qwen3-VL",
+          "model": "Qwen3-VL-2B + Qwen3-4B",
           "tool": "posttext",
           "quality": 2,
           "licence": "Apache-2.0",
@@ -53,6 +47,21 @@
           "quality": 2,
           "licence": "CreativeML OpenRAIL++-M",
           "commercial_use": "yes"
+        }
+      }
+    },
+    "lora_image_generation": {
+      "label": "Pictures with a taught product or look (LoRA)",
+      "options": {
+        "local-sdxl-with-lora": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "stabilityai/stable-diffusion-xl-base-1.0",
+          "tool": "gen",
+          "quality": 2,
+          "licence": "CreativeML OpenRAIL++-M",
+          "commercial_use": "yes",
+          "note": "needs LORA=<name> of a LoRA made by prod lora"
         },
         "fal-flux-lora": {
           "executor": "external",
@@ -65,8 +74,10 @@
           "price": {
             "unit": "image",
             "usd": 0.04,
-            "source": "platform-infra-kit operations/production/wsl/prod_lora.py (about, 0.035 a megapixel)"
-          }
+            "source": "platform-infra-kit operations/production/wsl/prod_lora.py (about, 0.035 a megapixel)",
+            "varies": true
+          },
+          "note": "needs LORA=<name> of a LoRA made by prod ai lora"
         }
       }
     },
@@ -121,7 +132,11 @@
           "price": {
             "unit": "second",
             "usd": 0.0625,
-            "source": "platform-infra-kit operations/production/wsl/prod_vmatte.py (1080p at 30 fps: 0.001 a megapixel frame)"
+            "source": "platform-infra-kit operations/production/wsl/prod_vmatte.py (1080p at 30 fps: 0.001 a megapixel frame)",
+            "varies": true
+          },
+          "settings": {
+            "CLOUD": "1"
           }
         }
       }
@@ -151,7 +166,10 @@
           "tool": "motion",
           "quality": 1,
           "licence": "Apache-2.0",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "settings": {
+            "AI": "1"
+          }
         },
         "fal-kling-25-turbo": {
           "executor": "external",
@@ -165,7 +183,14 @@
             "unit": "second",
             "usd": 0.07,
             "minimum_usd": 0.35,
-            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py",
+            "allowed_units": [
+              5,
+              10
+            ]
+          },
+          "settings": {
+            "MODEL": "kling"
           }
         },
         "fal-wan22-480p": {
@@ -179,9 +204,15 @@
           "price": {
             "unit": "second",
             "usd": 0.04,
-            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py",
+            "allowed_units": [
+              5,
+              10
+            ]
           },
-          "variant": "wan480"
+          "settings": {
+            "MODEL": "wan480"
+          }
         },
         "fal-wan22-720p": {
           "executor": "external",
@@ -194,9 +225,15 @@
           "price": {
             "unit": "second",
             "usd": 0.08,
-            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py",
+            "allowed_units": [
+              5,
+              10
+            ]
           },
-          "variant": "wan"
+          "settings": {
+            "MODEL": "wan"
+          }
         }
       }
     },
@@ -224,7 +261,11 @@
             "unit": "second",
             "usd": 0.031,
             "minimum_usd": 0.1,
-            "source": "platform-infra-kit operations/production/wsl/prod_vedit.py (0.05 for every 6.5 s begun, 0.10 with the second pass: the upper end)"
+            "source": "platform-infra-kit operations/production/wsl/prod_vedit.py (0.05 for every 6.5 s begun, 0.10 with the second pass: the upper end)",
+            "varies": true
+          },
+          "settings": {
+            "CLOUD": "1"
           }
         }
       }
@@ -245,6 +286,9 @@
             "usd": 0.005,
             "minimum_usd": 0.2,
             "source": "platform-infra-kit operations/production/wsl/prod_lipsync.py"
+          },
+          "settings": {
+            "MODEL": "latentsync"
           }
         },
         "fal-sync-2": {
@@ -259,6 +303,9 @@
             "unit": "second",
             "usd": 0.05,
             "source": "platform-infra-kit operations/production/wsl/prod_lipsync.py"
+          },
+          "settings": {
+            "MODEL": "sync"
           }
         }
       }
@@ -303,7 +350,7 @@
       }
     },
     "sound_effects": {
-      "label": "Sound effects (no music)",
+      "label": "Sound effects from words",
       "options": {
         "local-moss-sfx": {
           "executor": "local",
@@ -326,9 +373,13 @@
             "unit": "second",
             "usd": 0.002,
             "source": "platform-infra-kit operations/production/wsl/prod_sfx.py"
-          },
-          "variant": "text"
-        },
+          }
+        }
+      }
+    },
+    "video_sound": {
+      "label": "Sound made to fit a video",
+      "options": {
         "fal-mmaudio": {
           "executor": "external",
           "provider": "fal",
@@ -341,8 +392,7 @@
             "unit": "second",
             "usd": 0.001,
             "source": "platform-infra-kit operations/production/wsl/prod_sfx.py"
-          },
-          "variant": "video"
+          }
         }
       }
     },
@@ -381,7 +431,9 @@
           "quality": 3,
           "licence": "Tencent Hunyuan 3D: not for use in the EU, the UK or South Korea",
           "commercial_use": "check",
-          "variant": "hunyuan"
+          "settings": {
+            "ENGINE": "hunyuan"
+          }
         }
       }
     },
@@ -422,10 +474,14 @@
           "price": {
             "unit": "run",
             "usd": 2,
-            "source": "platform-infra-kit operations/production/wsl/prod_lora.py (1000 steps)"
+            "source": "platform-infra-kit operations/production/wsl/prod_lora.py (1000 steps)",
+            "varies": true
           }
         }
       }
     }
-  }
+  },
+  "vision_models": [
+    "gpt-6-luna"
+  ]
 }

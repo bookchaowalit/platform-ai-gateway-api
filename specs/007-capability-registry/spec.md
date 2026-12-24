@@ -19,7 +19,7 @@ on, what it costs and what is switched on.
   provider call, no reservation, no job. The caller runs the option it gets.
 
 Plan body: `task`, `policy` (default `local_only`), `option` (only with `custom`), `units` (default 1: images, seconds
-or runs), `max_usd` (default 0), `privacy_class` (default `private`), `commercial` (default false), `installed` (local
+or runs), `max_usd` (default 0), `estimate_usd` (only with `custom`: the caller's own count of an outside job), `privacy_class` (default `private`), `commercial` (default false), `installed` (local
 option ids the caller has).
 
 | Policy | Choice |
@@ -39,15 +39,23 @@ option ids the caller has).
 | `disabled`, `not_configured` | known, but off or not set up here |
 | `metadata_only` | listed, never planned (music; transcription routing) |
 
+An option names its `tool` and the `settings` that make the tool run that model and not its default one. `vision`
+offers only gateway models in the registry's `vision_models`: add a model there after checking that it takes images.
+Local text models are offered for `post_caption` only, because no prod tool takes a free prompt.
+
 ## Money and data rules
 
 1. A paid option is never chosen unless `max_usd` is above 0 and covers its known price.
 2. An outside provider also needs its name in `AI_CAPABILITY_EXTERNAL_PROVIDERS` (comma list, empty by default).
-3. A gateway route also needs the caller's scope and room in the monthly budget. The real check stays at the generate
+3. A gateway route also needs the caller's scope and room in the monthly budget (for images also the media budget). The real check stays at the generate
    endpoints; a plan reserves nothing and does not count per-subject caps.
 4. `private` and `restricted` data only gets local options.
 5. `alternatives` passed the same limits as the selected option. Nothing outside them is a fallback.
-6. Spend on outside providers is made and recorded by the caller (`prod cost`), not by this gateway's ledger.
+6. A price marked `varies` (size, frames, steps) is never guessed: without `estimate_usd` the option is skipped as
+   `no_price`. An amount the tool cannot make (1.5 pictures, a 3 s clip from a 5 or 10 s model) is skipped as `units`.
+7. A text price is the most a request within the default limit can be charged, counted as the runner reserves it, plus
+   a fallback try. It is far above a usual request.
+8. Spend on outside providers is made and recorded by the caller (`prod cost`), not by this gateway's ledger.
 
 ## Not covered
 
