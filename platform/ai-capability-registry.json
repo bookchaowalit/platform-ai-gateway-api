@@ -1,0 +1,431 @@
+{
+  "schema_version": "solo-empire.ai-capability-registry.v1",
+  "updated_at": "2026-12-25",
+  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at.",
+  "tasks": {
+    "text_generation": {
+      "label": "Text and structured output",
+      "gateway": "text",
+      "options": {
+        "local-qwen3": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Qwen3",
+          "tool": "posttext",
+          "quality": 2,
+          "licence": "Apache-2.0",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "vision": {
+      "label": "Image understanding",
+      "gateway": "text",
+      "options": {
+        "local-qwen3-vl": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Qwen3-VL",
+          "tool": "posttext",
+          "quality": 2,
+          "licence": "Apache-2.0",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "embedding": {
+      "label": "Embeddings",
+      "options": {}
+    },
+    "reranking": {
+      "label": "Reranking",
+      "options": {}
+    },
+    "image_generation": {
+      "label": "Image generation",
+      "gateway": "media-image",
+      "options": {
+        "local-sdxl": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "stabilityai/stable-diffusion-xl-base-1.0",
+          "tool": "gen",
+          "quality": 2,
+          "licence": "CreativeML OpenRAIL++-M",
+          "commercial_use": "yes"
+        },
+        "fal-flux-lora": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/flux-lora",
+          "tool": "gen",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "image",
+            "usd": 0.04,
+            "source": "platform-infra-kit operations/production/wsl/prod_lora.py (about, 0.035 a megapixel)"
+          }
+        }
+      }
+    },
+    "image_editing": {
+      "label": "Image editing",
+      "options": {
+        "local-sdxl-inpaint": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "SDXL inpainting",
+          "tool": "edit",
+          "quality": 2,
+          "licence": "CreativeML OpenRAIL++-M",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "image_upscale": {
+      "label": "Image upscale",
+      "options": {
+        "local-real-esrgan": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Real-ESRGAN",
+          "tool": "upscale",
+          "quality": 2,
+          "licence": "BSD-3-Clause",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "background_removal": {
+      "label": "Background removal",
+      "options": {
+        "local-birefnet": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "BiRefNet (pictures), IS-Net (video)",
+          "tool": "rmbg",
+          "quality": 2,
+          "licence": "MIT / Apache-2.0",
+          "commercial_use": "yes"
+        },
+        "fal-ben-v2": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/ben/v2/video",
+          "tool": "rmbg",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.0625,
+            "source": "platform-infra-kit operations/production/wsl/prod_vmatte.py (1080p at 30 fps: 0.001 a megapixel frame)"
+          }
+        }
+      }
+    },
+    "video_generation": {
+      "label": "Video from words",
+      "gateway": "media-video",
+      "options": {
+        "local-wan21": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Wan2.1 1.3B",
+          "tool": "video",
+          "quality": 1,
+          "licence": "Apache-2.0",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "image_to_video": {
+      "label": "Video from a picture",
+      "options": {
+        "local-wan-vace": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Wan VACE 1.3B",
+          "tool": "motion",
+          "quality": 1,
+          "licence": "Apache-2.0",
+          "commercial_use": "yes"
+        },
+        "fal-kling-25-turbo": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/kling-video/v2.5-turbo/pro/image-to-video",
+          "tool": "i2v",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.07,
+            "minimum_usd": 0.35,
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
+          }
+        },
+        "fal-wan22-480p": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/wan/v2.2-a14b/image-to-video",
+          "tool": "i2v",
+          "quality": 2,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.04,
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
+          },
+          "variant": "wan480"
+        },
+        "fal-wan22-720p": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/wan/v2.2-a14b/image-to-video",
+          "tool": "i2v",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.08,
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
+          },
+          "variant": "wan"
+        }
+      }
+    },
+    "video_editing": {
+      "label": "Video editing (take a thing out)",
+      "options": {
+        "local-wan-vace-edit": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Wan VACE 1.3B",
+          "tool": "edit",
+          "quality": 2,
+          "licence": "Apache-2.0",
+          "commercial_use": "yes"
+        },
+        "fal-void": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/void-video-inpainting",
+          "tool": "edit",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.031,
+            "minimum_usd": 0.1,
+            "source": "platform-infra-kit operations/production/wsl/prod_vedit.py (0.05 for every 6.5 s begun, 0.10 with the second pass: the upper end)"
+          }
+        }
+      }
+    },
+    "lip_sync": {
+      "label": "Lip sync",
+      "options": {
+        "fal-latentsync": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/latentsync",
+          "tool": "lipsync",
+          "quality": 2,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.005,
+            "minimum_usd": 0.2,
+            "source": "platform-infra-kit operations/production/wsl/prod_lipsync.py"
+          }
+        },
+        "fal-sync-2": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/sync-lipsync/v2",
+          "tool": "lipsync",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.05,
+            "source": "platform-infra-kit operations/production/wsl/prod_lipsync.py"
+          }
+        }
+      }
+    },
+    "speech_to_text": {
+      "label": "Speech to text",
+      "gateway": "transcription-routing",
+      "options": {
+        "local-whisper": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Whisper large-v3",
+          "tool": "subs",
+          "quality": 3,
+          "licence": "MIT",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "text_to_speech": {
+      "label": "Text to speech",
+      "options": {
+        "local-f5-tts-thai": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "F5-TTS-THAI",
+          "tool": "tts",
+          "quality": 2,
+          "licence": "CC-BY-4.0 on its card, trained from CC-BY-NC-4.0 weights",
+          "commercial_use": "check"
+        },
+        "local-chatterbox": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Chatterbox Multilingual",
+          "tool": "dub",
+          "quality": 2,
+          "licence": "MIT",
+          "commercial_use": "yes",
+          "note": "used by dubbing; not a stand-alone voice-over tool"
+        }
+      }
+    },
+    "sound_effects": {
+      "label": "Sound effects (no music)",
+      "options": {
+        "local-moss-sfx": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "MOSS-SoundEffect v2.0",
+          "tool": "sound",
+          "quality": 2,
+          "licence": "Apache-2.0",
+          "commercial_use": "yes"
+        },
+        "fal-elevenlabs-sfx": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/elevenlabs/sound-effects/v2",
+          "tool": "sfx",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.002,
+            "source": "platform-infra-kit operations/production/wsl/prod_sfx.py"
+          },
+          "variant": "text"
+        },
+        "fal-mmaudio": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/mmaudio-v2",
+          "tool": "sfx",
+          "quality": 2,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "second",
+            "usd": 0.001,
+            "source": "platform-infra-kit operations/production/wsl/prod_sfx.py"
+          },
+          "variant": "video"
+        }
+      }
+    },
+    "music": {
+      "label": "Music (listed only)",
+      "options": {
+        "local-ace-step": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "ACE-Step 1.5",
+          "tool": "compose",
+          "quality": 2,
+          "licence": "MIT",
+          "commercial_use": "yes",
+          "metadata_only": true
+        }
+      }
+    },
+    "model_3d": {
+      "label": "3D model from a picture",
+      "options": {
+        "local-triposr": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "TripoSR",
+          "tool": "model3d",
+          "quality": 2,
+          "licence": "MIT",
+          "commercial_use": "yes"
+        },
+        "local-hunyuan3d-mini": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "Hunyuan3D-2mini",
+          "tool": "model3d",
+          "quality": 3,
+          "licence": "Tencent Hunyuan 3D: not for use in the EU, the UK or South Korea",
+          "commercial_use": "check",
+          "variant": "hunyuan"
+        }
+      }
+    },
+    "rig_3d": {
+      "label": "3D rigging",
+      "options": {
+        "local-unirig": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "UniRig",
+          "tool": "rig",
+          "quality": 2,
+          "licence": "MIT",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "model_training": {
+      "label": "Teach a look or product (LoRA)",
+      "options": {
+        "local-sdxl-lora": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "SDXL LoRA",
+          "tool": "lora",
+          "quality": 2,
+          "licence": "CreativeML OpenRAIL++-M",
+          "commercial_use": "yes"
+        },
+        "fal-flux-lora-training": {
+          "executor": "external",
+          "provider": "fal",
+          "model": "fal-ai/flux-lora-fast-training",
+          "tool": "lora-cloud",
+          "quality": 3,
+          "licence": "the model's terms on fal.ai",
+          "commercial_use": "check",
+          "price": {
+            "unit": "run",
+            "usd": 2,
+            "source": "platform-infra-kit operations/production/wsl/prod_lora.py (1000 steps)"
+          }
+        }
+      }
+    }
+  }
+}
