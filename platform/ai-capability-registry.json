@@ -147,16 +147,31 @@
       }
     },
     "background_removal": {
-      "label": "Background removal",
-      "unit": "second",
+      "label": "Background removal from pictures",
+      "unit": "image",
       "options": {
         "local-birefnet": {
           "executor": "local",
           "provider": "prod-wsl",
-          "model": "BiRefNet (pictures), IS-Net (video)",
+          "model": "BiRefNet",
           "tool": "rmbg",
           "quality": 2,
-          "licence": "MIT / Apache-2.0",
+          "licence": "MIT",
+          "commercial_use": "yes"
+        }
+      }
+    },
+    "video_background_removal": {
+      "label": "Background removal from video",
+      "unit": "second",
+      "options": {
+        "local-isnet-video": {
+          "executor": "local",
+          "provider": "prod-wsl",
+          "model": "IS-Net",
+          "tool": "rmbg",
+          "quality": 2,
+          "licence": "Apache-2.0",
           "commercial_use": "yes"
         },
         "fal-ben-v2": {
@@ -466,6 +481,9 @@
           "limits": {
             "min": 0.5,
             "max": 22
+          },
+          "settings": {
+            "COUNT": "1"
           }
         }
       }

@@ -572,6 +572,7 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
         provider: text.provider ?? 'unset',
         models: text.models,
         default_token_budget: text.limits.default_token_budget,
+        max_output_tokens: text.limits.max_output_tokens,
         own_rates: ownRates(privateRouteSubject(result)),
         fallback_models: text.fallback_models,
       },

@@ -256,7 +256,7 @@ interface RequestOptions {
 
 const REQUEST_REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
-const PROFILE_DEFAULT_OUTPUT: Record<AiProfile, number> = {
+export const PROFILE_DEFAULT_OUTPUT: Readonly<Record<AiProfile, number>> = {
   fast: 512,
   balanced: 1024,
   quality: 2048,

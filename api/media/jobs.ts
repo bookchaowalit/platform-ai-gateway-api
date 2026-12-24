@@ -233,6 +233,20 @@ export function effectiveMaxPromptChars(registry: MediaGenerationRegistry, env: 
   return typeof fromRegistry === 'number' && fromRegistry > 0 ? Math.min(fromEnv, fromRegistry) : fromEnv;
 }
 
+/** The models each caller may use; null = no list set, 'invalid' = a list nobody can read. */
+export function readMediaSubjectModels(env: NodeJS.ProcessEnv): Record<string, string[]> | null | 'invalid' {
+  const raw = (env.AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isObject(parsed) && Object.values(parsed).every((v) => Array.isArray(v) && v.every((m) => typeof m === 'string'))
+      ? parsed as Record<string, string[]>
+      : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
 export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
   const { db, registry, env } = deps;
   const registryProblems = validateMediaGenerationRegistry(registry).problems;
@@ -242,17 +256,7 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
   // Never longer than the bucket's 30-day lifecycle rule, or reads would sign URLs for deleted objects.
   const retentionDays = Math.min(intEnv(env.AI_GATEWAY_MEDIA_RETENTION_DAYS, 30, 1, 3_650), 30);
   const subjectHashKey = (env.AI_GATEWAY_MEDIA_SUBJECT_HASH_KEY || '').trim();
-  let subjectModels: Record<string, string[]> | null | 'invalid' = null;
-  if ((env.AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON || '').trim()) {
-    try {
-      const parsed = JSON.parse(env.AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON as string) as unknown;
-      subjectModels = isObject(parsed) && Object.values(parsed).every((v) => Array.isArray(v) && v.every((m) => typeof m === 'string'))
-        ? parsed as Record<string, string[]>
-        : 'invalid';
-    } catch {
-      subjectModels = 'invalid';
-    }
-  }
+  const subjectModels = readMediaSubjectModels(env);
 
   // Only look inside the registry once it passed validation; a malformed one keeps media off.
   const usableModels = registryProblems.length ? [] : Object.entries(registry.models)

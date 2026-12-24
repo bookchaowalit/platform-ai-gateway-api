@@ -21,7 +21,7 @@ const FULL: CapabilityCaller = { scopes: ['ai:generate', 'ai:image', 'ai:video']
 function facts(env: NodeJS.ProcessEnv = {}, media: GatewayFacts['media']['models'] = []): GatewayFacts {
   return {
     env: { AI_GATEWAY_INPUT_USD_PER_1K: '0.001', AI_GATEWAY_OUTPUT_USD_PER_1K: '0.002', ...env },
-    text: { configured: true, provider: 'openai', models: { fast: 'gpt-6-luna', balanced: 'gpt-6-luna', quality: 'gpt-6-luna' }, default_token_budget: 4000, own_rates: {}, fallback_models: { fast: null, balanced: null, quality: null } },
+    text: { configured: true, provider: 'openai', models: { fast: 'gpt-6-luna', balanced: 'gpt-6-luna', quality: 'gpt-6-luna' }, default_token_budget: 4000, max_output_tokens: 4096, own_rates: {}, fallback_models: { fast: null, balanced: null, quality: null } },
     media: { configured: true, models: media },
   };
 }
@@ -155,7 +155,7 @@ test('SPEC-007 AC-10 malformed plans are refused', () => {
 
 test('SPEC-007 AC-12 a price that depends on size needs the caller to count it', () => {
   const f = facts({ AI_CAPABILITY_EXTERNAL_PROVIDERS: 'fal' });
-  const ask = { task: 'background_removal', policy: 'custom', option: 'fal-ben-v2', units: 8, max_usd: 0.5, privacy_class: 'public' };
+  const ask = { task: 'video_background_removal', policy: 'custom', option: 'fal-ben-v2', units: 8, max_usd: 0.5, privacy_class: 'public' };
   assert.equal(reason(plan(ask, f), 'fal-ben-v2'), 'no_price');
   assert.equal(reason(plan({ ...ask, estimate_usd: 1 }, f), 'fal-ben-v2'), 'over_max_usd');
   assert.equal(plan({ ...ask, estimate_usd: 0.4 }, f).selected.estimated_usd, 0.4);
@@ -202,11 +202,12 @@ test('SPEC-007 AC-14 an option fits its task and says how to run it', () => {
   assert.ok(!ids('sound_effects').includes('fal-mmaudio')); // it needs a video
   assert.deepEqual(ids('video_sound'), ['fal-mmaudio']);
   assert.ok(!ids('text_to_speech').includes('local-chatterbox')); // it takes a recording
-  assert.deepEqual(ids('vision'), ['gateway-vision-quality']);
+  assert.deepEqual(ids('vision'), ['gateway-vision-fast', 'gateway-vision-balanced', 'gateway-vision-quality']);
+  assert.deepEqual(ids('background_removal'), ['local-birefnet']); // the paid one takes video only
   const textOnly = facts();
   textOnly.text.models = { fast: 'words-only', balanced: 'words-only', quality: 'words-only' };
   assert.deepEqual(ids('vision', textOnly), []);
-  assert.deepEqual(ids('text_generation', textOnly), ['gateway-text-quality']);
+  assert.deepEqual(ids('text_generation', textOnly), ['gateway-text-fast', 'gateway-text-balanced', 'gateway-text-quality']);
 });
 
 test('SPEC-007 AC-16 a plan can be run as it is given: model id, needed settings, length of the file', () => {
@@ -220,6 +221,8 @@ test('SPEC-007 AC-16 a plan can be run as it is given: model id, needed settings
   }
   assert.equal(reason(plan({ ...ask, task: 'lip_sync', option: 'fal-sync-2', units: 10, max_usd: 0.1 }, f), 'fal-sync-2'), 'over_max_usd');
   assert.equal(plan({ ...ask, task: 'sound_effects', option: 'fal-elevenlabs-sfx', max_usd: 0.001 }, f).selected.units, 0.5);
+  // The price is for one sound; the tool would make two.
+  assert.deepEqual(plan({ ...ask, task: 'sound_effects', option: 'fal-elevenlabs-sfx' }, f).selected.settings, { COUNT: '1' });
   assert.equal(reason(plan({ task: 'image_generation', units: 9, installed: ['local-sdxl'] }, f), 'local-sdxl'), 'units');
   assert.equal(reason(plan({ task: 'video_editing', units: 61, installed: ['local-wan-vace-edit'] }, f), 'local-wan-vace-edit'), 'units');
   assert.equal(reason(plan({ task: 'dubbing', commercial: true, installed: ['local-chatterbox'] }, f), 'local-chatterbox'), 'commercial_use');
@@ -230,6 +233,18 @@ test('SPEC-007 AC-16 a plan can be run as it is given: model id, needed settings
   assert.equal(cost('text_generation'), 2 * cost('vision'));
   second.text.fallback_models = { fast: 'unknown', balanced: 'unknown', quality: 'unknown' };
   assert.equal(plan({ ...ask, policy: 'premium', task: 'vision' }, second).selected, null);
+});
+
+test('SPEC-007 AC-17 a text profile that its own answer length keeps from running is not planned', () => {
+  const ask = { task: 'text_generation', policy: 'premium', max_usd: 1, privacy_class: 'internal' };
+  assert.equal(plan(ask).selected.variant, 'quality');
+  const small = facts();
+  small.text.default_token_budget = 1024; // as AI_GATEWAY_DEFAULT_TOKEN_BUDGET: quality answers up to 2048, balanced up to 1024
+  assert.equal(plan(ask, small).selected.variant, 'fast');
+  assert.equal(reason(plan(ask, small), 'gateway-text-quality'), 'not_configured');
+  const short = facts();
+  short.text.max_output_tokens = 1500;
+  assert.equal(plan(ask, short).selected.variant, 'balanced');
 });
 
 test('SPEC-007 a minimum charge counts for a short job', () => {
@@ -281,10 +296,6 @@ test('SPEC-007 AC-11 over HTTP: api:read reads and plans, nobody else does, and 
     // A read token on a gateway with no budget: a paid route is out even with money allowed.
     const paid = asAny(await (await call('/api/ai/capabilities/plan', reader, { task: 'image_generation', policy: 'premium', max_usd: 5, privacy_class: 'public' })).json());
     assert.equal(paid.selected, null);
-    env.AI_GATEWAY_MEDIA_MONTHLY_BUDGET_USD = '5'; // the media cap alone is not a monthly budget
-    env.AI_GATEWAY_MEDIA_PROVIDERS = 'openai';
-    const capped = asAny(await (await call('/api/ai/capabilities/plan', reader, { task: 'image_generation', policy: 'premium', max_usd: 5, privacy_class: 'public' })).json());
-    assert.equal(capped.selected, null);
     const bad = await call('/api/ai/capabilities/plan', reader, { task: 'nope' });
     assert.equal(bad.status, 400);
     assert.equal(asAny(await bad.json()).code, 'unknown_task');
@@ -298,4 +309,44 @@ test('SPEC-007 AC-11 over HTTP: api:read reads and plans, nobody else does, and 
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('SPEC-007 AC-18 over HTTP: a picture needs the overall budget and the media budget, and a blank model list is no list', async () => {
+  const reader = randomBytes(24).toString('base64url');
+  const key = randomBytes(24).toString('base64url');
+  const ask = async (extra: NodeJS.ProcessEnv) => {
+    const store = openTelemetryStore(':memory:', loadTelemetryMigration());
+    const service = createAiGatewayService({
+      env: {
+        API_TOKENS_JSON: JSON.stringify([{ subject: 'prod-wsl', token_hash: createHash('sha256').update(reader, 'utf8').digest('hex'), scopes: ['api:read', 'ai:image'] }]),
+        AI_GATEWAY_MEDIA_ENABLED: 'true', AI_GATEWAY_MEDIA_PROVIDERS: 'openai', AI_GATEWAY_MEDIA_MONTHLY_BUDGET_USD: '5',
+        AI_GATEWAY_MEDIA_PAYLOAD_KEYS_JSON: JSON.stringify({ current: 'k1', keys: { k1: randomBytes(32).toString('base64') } }),
+        AI_GATEWAY_MEDIA_QUEUE_KEY: key, AI_GATEWAY_MEDIA_SUBJECT_HASH_KEY: key,
+        AI_GATEWAY_MEDIA_WORKER_URL: 'http://127.0.0.1:9', AI_GATEWAY_MEDIA_WORKER_ENQUEUE_TOKEN: key,
+        AI_GATEWAY_MEDIA_R2_ACCOUNT_ID: 'acct', AI_GATEWAY_MEDIA_R2_BUCKET: 'ai-media',
+        AI_GATEWAY_MEDIA_R2_ACCESS_KEY_ID: key, AI_GATEWAY_MEDIA_R2_SECRET_ACCESS_KEY: key,
+        ...extra,
+      },
+      store, log: () => undefined, mediaHousekeepingMs: 0,
+    });
+    await new Promise<void>((resolve) => { service.server.listen(0, '127.0.0.1', resolve); });
+    try {
+      const res = await fetch(`http://127.0.0.1:${(service.server.address() as AddressInfo).port}/api/ai/capabilities/plan`, {
+        method: 'POST', headers: { authorization: `Bearer ${reader}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ task: 'image_generation', policy: 'premium', max_usd: 5, privacy_class: 'public' }),
+      });
+      return asAny(await res.json());
+    } finally {
+      service.server.closeAllConnections();
+      await new Promise<void>((resolve) => { service.server.close(() => resolve()); });
+      store.close();
+    }
+  };
+  const both = { LLM_LAB_MONTHLY_BUDGET_USD: '50' };
+  assert.equal((await ask(both)).selected?.option, 'gateway-openai-image');
+  assert.equal(reason(await ask({}), 'gateway-openai-image'), 'budget'); // the media cap alone is not a monthly budget
+  assert.equal(reason(await ask({ ...both, AI_GATEWAY_MEDIA_MONTHLY_BUDGET_USD: '0' }), 'gateway-openai-image'), 'budget');
+  assert.equal((await ask({ ...both, AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON: '  ' })).selected?.option, 'gateway-openai-image');
+  assert.equal(reason(await ask({ ...both, AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON: '{"prod-wsl":[]}' }), 'gateway-openai-image'), 'disabled');
+  assert.equal((await ask({ ...both, AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON: '[' })).selected, null);
 });

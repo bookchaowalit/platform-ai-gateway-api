@@ -10,6 +10,7 @@
  * a paid one the caller did not allow.
  */
 
+import { PROFILE_DEFAULT_OUTPUT } from './ai_gateway.js';
 import registryJson from '../platform/ai-capability-registry.json' with { type: 'json' };
 
 export const AI_CAPABILITIES_CONTRACT = 'solo-empire.ai-capabilities.v1' as const;
@@ -115,7 +116,7 @@ export interface CapabilityOption {
 /** Live facts of the gateway's own routes, passed in so this module stays pure. */
 export interface GatewayFacts {
   env: NodeJS.ProcessEnv;
-  text: { configured: boolean; provider: string; models: Record<string, string | null>; default_token_budget: number; own_rates: Record<string, { input: number; output: number }>; fallback_models: Record<string, string | null> };
+  text: { configured: boolean; provider: string; models: Record<string, string | null>; default_token_budget: number; max_output_tokens: number; own_rates: Record<string, { input: number; output: number }>; fallback_models: Record<string, string | null> };
   media: {
     configured: boolean;
     models: Array<{ id: string; kind: 'image' | 'video'; provider: string; provider_model: string; enabled: boolean; provider_on: boolean; max_usd: number | null; max_n: number; seconds: number[]; privacy_classes: string[] }>;
@@ -247,17 +248,18 @@ function gatewayOptions(task: string, entry: RegistryTask, facts: GatewayFacts, 
       return registry.vision_models.includes(model)
         && (!second || registry.vision_models.includes(second) || registry.text_only_models.includes(second));
     };
-    // Profiles with one model at one price are one choice; the highest profile names it.
-    const choices = new Map<string, { model: string; profile: keyof typeof quality }>();
+    // As parseRequest: a profile whose usual answer length is over the limits is refused unless the caller sets its own.
+    const runs = (profile: keyof typeof quality) => PROFILE_DEFAULT_OUTPUT[profile] <= facts.text.max_output_tokens
+      && PROFILE_DEFAULT_OUTPUT[profile] < facts.text.default_token_budget;
+    const choices: Array<{ model: string; profile: keyof typeof quality }> = [];
     for (const profile of ['fast', 'balanced', 'quality'] as const) {
       const model = facts.text.models[profile];
-      if (!model || (task === 'vision' && !seesImages(profile, model))) continue;
-      choices.set(`${model} ${priceOf(profile)?.usd}`, { model, profile });
+      if (model && (task !== 'vision' || seesImages(profile, model))) choices.push({ model, profile });
     }
-    if (choices.size === 0 && !facts.text.configured) choices.set('', { model: 'unset', profile: 'balanced' });
-    return [...choices.values()].map(({ model, profile }) => ({
+    if (choices.length === 0 && !facts.text.configured) choices.push({ model: 'unset', profile: 'balanced' });
+    return choices.map(({ model, profile }) => ({
       id: `gateway-${task === 'vision' ? 'vision' : 'text'}-${profile}`, executor: 'gateway', provider: facts.text.provider, model, variant: profile,
-      state: facts.text.configured ? 'ready' : 'not_configured', endpoint: '/api/ai/generate', requires_scope: 'ai:generate',
+      state: facts.text.configured && runs(profile) ? 'ready' : 'not_configured', endpoint: '/api/ai/generate', requires_scope: 'ai:generate',
       quality: quality[profile], commercial_use: 'yes', unit: entry.unit, price: priceOf(profile),
     }));
   }
@@ -445,7 +447,7 @@ export function planCapability(
     max_usd: input.max_usd,
     status: fits.length ? 'selected' : options.length ? 'no_option' : 'unsupported',
     selected: fits.length ? view(fits[0]) : null,
-    // Each one passed the same limits, so a caller may use the next when the first fails.
+    // Each one fits max_usd by itself, not after another: a failed try can be billed, so plan again with what is left.
     alternatives: fits.slice(1).map(view),
     skipped,
   };

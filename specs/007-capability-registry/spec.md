@@ -55,9 +55,11 @@ Local text models are offered for `post_caption` only, because no prod tool take
    `model_id` is what the media endpoint takes in `models`; `needs` names a setting the caller fills in (`LORA`).
    A paid option whose amount is the length of the caller's file (lip sync, video sound) is `no_price` until
    `units` or `estimate_usd` says it.
-5. `alternatives` passed the same limits as the selected option. Nothing outside them is a fallback.
+5. Each of `alternatives` fits the same limits by itself, not after another one: a failed try can be billed, so ask
+   again with the money that is left before using the next. Nothing outside them is a fallback.
 6. A price marked `varies` (size, frames, steps) is never guessed: without `estimate_usd` the option is skipped as
    `no_price`. For a fixed price that count can only raise the estimate. An amount the option cannot make (1.5 pictures, a 3 s clip from a 5 or 10 s model), local or paid, is skipped as `units`.
+   Each text profile is its own option; one whose usual answer length is over the gateway's limits is `not_configured`.
 7. A text price is the most a request within the default limit can be charged, counted as the runner reserves it, plus
    a fallback try. It is far above a usual request.
 8. Spend on outside providers is made and recorded by the caller (`prod cost`), not by this gateway's ledger.

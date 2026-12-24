@@ -21,7 +21,7 @@ import type { GatewayFacts } from '../ai_capabilities.js';
 import type { AiAttemptAdmission } from '../ai_shared_admission.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { parsePayloadKeys, type SignedQueueMessage } from './crypto.js';
-import { createMediaJobs, effectiveMaxPromptChars, type MediaCaller, type MediaJobs, type MediaResult } from './jobs.js';
+import { createMediaJobs, effectiveMaxPromptChars, readMediaSubjectModels, type MediaCaller, type MediaJobs, type MediaResult } from './jobs.js';
 import { r2SignerFromEnv } from './r2.js';
 import { validateMediaGenerationRegistry, type MediaGenerationRegistry } from './registry.js';
 import defaultRegistryJson from '../../platform/media-generation-routing.json' with { type: 'json' };
@@ -219,13 +219,9 @@ export function createMediaHttp(deps: MediaHttpDeps): MediaHttp {
   function catalogAccess(result: WorkspaceAuthResult): { providers: Set<string>; allowed: string[] | undefined } {
     const providers = new Set((env.AI_GATEWAY_MEDIA_PROVIDERS || '').split(',').map((p) => p.trim()).filter(Boolean));
     const callerKey = result.workspace ? `${result.workspace}:${result.subject}` : String(result.subject ?? '');
-    try {
-      const parsedAllow = JSON.parse(env.AI_GATEWAY_MEDIA_SUBJECT_MODELS_JSON || '{}') as Record<string, unknown>;
-      const entry = Object.hasOwn(parsedAllow, callerKey) ? parsedAllow[callerKey] : undefined;
-      return { providers, allowed: Array.isArray(entry) ? entry.filter((m): m is string => typeof m === 'string') : undefined };
-    } catch {
-      return { providers, allowed: [] };
-    }
+    const lists = readMediaSubjectModels(env);
+    if (lists === 'invalid') return { providers, allowed: [] };
+    return { providers, allowed: lists && Object.hasOwn(lists, callerKey) ? lists[callerKey] : undefined };
   }
 
   /** SPEC-007: what the capability registry needs to know about media routes for this caller. */
