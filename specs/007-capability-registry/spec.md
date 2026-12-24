@@ -50,6 +50,11 @@ Local text models are offered for `post_caption` only, because no prod tool take
 3. A gateway route also needs the caller's scope and room in the monthly budget (for images also the media budget). The real check stays at the generate
    endpoints; a plan reserves nothing and does not count per-subject caps.
 4. `private` and `restricted` data only gets local options; a gateway provider may take less still.
+   An image is never sent on to a fallback model listed in `text_only_models`; a profile whose fallback is in
+   neither list is not offered for `vision`.
+   `model_id` is what the media endpoint takes in `models`; `needs` names a setting the caller fills in (`LORA`).
+   A paid option whose amount is the length of the caller's file (lip sync, video sound) is `no_price` until
+   `units` or `estimate_usd` says it.
 5. `alternatives` passed the same limits as the selected option. Nothing outside them is a fallback.
 6. A price marked `varies` (size, frames, steps) is never guessed: without `estimate_usd` the option is skipped as
    `no_price`. For a fixed price that count can only raise the estimate. An amount the option cannot make (1.5 pictures, a 3 s clip from a 5 or 10 s model), local or paid, is skipped as `units`.

@@ -54,6 +54,10 @@ interface RegistryOption {
   commercial_use: 'yes' | 'check';
   price?: CapabilityPrice;
   limits?: CapabilityLimits;
+  /** Settings only the caller can fill in, with what to put there. */
+  needs?: Record<string, string>;
+  /** The amount is the length of the caller's own file: a paid plan must be told it. */
+  units_from_file?: boolean;
   metadata_only?: boolean;
   note?: string;
 }
@@ -71,6 +75,8 @@ export interface CapabilityRegistry {
   updated_at: string;
   /** Gateway text models known to take images; any other is not offered for vision. */
   vision_models: string[];
+  /** Never read an image. generateAi does not try such a fallback with one. */
+  text_only_models: string[];
   tasks: Record<string, RegistryTask>;
 }
 
@@ -96,6 +102,10 @@ export interface CapabilityOption {
   commercial_use: 'yes' | 'check';
   unit: PriceUnit;
   limits?: CapabilityLimits;
+  needs?: Record<string, string>;
+  units_from_file?: boolean;
+  /** What POST /api/ai/media/requests takes in `models`. */
+  model_id?: string;
   price: CapabilityPrice | null;
   /** Data classes a gateway provider takes (executor gateway, media). */
   privacy_classes?: string[];
@@ -145,6 +155,7 @@ export function validateCapabilityRegistry(registry: unknown): string[] {
   if (!isObject(registry) || !isObject(registry.tasks)) return ['registry is malformed'];
   if (registry.schema_version !== AI_CAPABILITY_REGISTRY_SCHEMA) problems.push('schema_version is not supported');
   if (!Array.isArray(registry.vision_models) || !registry.vision_models.every((m) => typeof m === 'string' && m !== '')) problems.push('vision_models is malformed');
+  if (!Array.isArray(registry.text_only_models) || !registry.text_only_models.every((m) => typeof m === 'string' && m !== '')) problems.push('text_only_models is malformed');
   const seen = new Set<string>();
   for (const [task, entry] of Object.entries(registry.tasks)) {
     if (!isObject(entry) || typeof entry.label !== 'string' || !isObject(entry.options)) {
@@ -166,6 +177,9 @@ export function validateCapabilityRegistry(registry: unknown): string[] {
       if (option.commercial_use !== 'yes' && option.commercial_use !== 'check') problems.push(`${at}: commercial_use is invalid`);
       if (option.settings !== undefined && !(isObject(option.settings)
         && Object.entries(option.settings).every(([k, v]) => SETTING.test(k) && typeof v === 'string' && v !== ''))) problems.push(`${at}: settings is malformed`);
+      if (option.needs !== undefined && !(isObject(option.needs)
+        && Object.entries(option.needs).every(([k, v]) => SETTING.test(k) && typeof v === 'string' && v !== ''))) problems.push(`${at}: needs is malformed`);
+      if (option.units_from_file !== undefined && typeof option.units_from_file !== 'boolean') problems.push(`${at}: units_from_file is malformed`);
       if (option.limits !== undefined && !limitsValid(option.limits)) problems.push(`${at}: limits is malformed`);
       const price = option.price;
       if (option.executor === 'local' && price !== undefined) problems.push(`${at}: a local option has no price`);
@@ -197,7 +211,7 @@ function rate(raw: string | undefined): number | null {
  * reserves it (bytes, not characters / 4). A failed first try can be billed before the fallback
  * runs, so both are counted.
  */
-function textPrice(facts: GatewayFacts, profile: string): CapabilityPrice | null {
+function textPrice(facts: GatewayFacts, profile: string, notTried: string[] = []): CapabilityPrice | null {
   const { env } = facts;
   const limit = facts.text.default_token_budget;
   const most = (input: number, output: number) => (limit * (INPUT_BYTES_FACTOR * input + output)) / 1000;
@@ -213,7 +227,9 @@ function textPrice(facts: GatewayFacts, profile: string): CapabilityPrice | null
   const otherInput = other(env.AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K, input);
   const otherOutput = other(env.AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K, output);
   if (otherInput === null || otherOutput === null) return null;
-  const fallback = facts.text.fallback_models[profile] ? most(otherInput, otherOutput) : 0;
+  // An image is never sent to a fallback that cannot read it (generateAi), so that try costs nothing.
+  const second = facts.text.fallback_models[profile];
+  const fallback = second && !notTried.includes(second) ? most(otherInput, otherOutput) : 0;
   return { unit: 'request', usd: round(most(input, output) + fallback), source };
 }
 
@@ -221,27 +237,34 @@ function round(value: number): number {
   return Math.ceil(value * 1_000_000 - 1e-6) / 1_000_000;
 }
 
-function gatewayOptions(task: string, entry: RegistryTask, facts: GatewayFacts, visionModels: string[]): CapabilityOption[] {
+function gatewayOptions(task: string, entry: RegistryTask, facts: GatewayFacts, registry: CapabilityRegistry): CapabilityOption[] {
   if (entry.gateway === 'text') {
     const quality = { fast: 1, balanced: 2, quality: 3 } as const;
+    const priceOf = (profile: string) => textPrice(facts, profile, task === 'vision' ? registry.text_only_models : []);
+    // Both the model and the fallback it may be sent on to must be known: one that reads images, or one that is skipped.
+    const seesImages = (profile: string, model: string) => {
+      const second = Object.hasOwn(facts.text.own_rates, profile) ? null : facts.text.fallback_models[profile];
+      return registry.vision_models.includes(model)
+        && (!second || registry.vision_models.includes(second) || registry.text_only_models.includes(second));
+    };
     // Profiles with one model at one price are one choice; the highest profile names it.
     const choices = new Map<string, { model: string; profile: keyof typeof quality }>();
     for (const profile of ['fast', 'balanced', 'quality'] as const) {
       const model = facts.text.models[profile];
-      if (!model || (task === 'vision' && !visionModels.includes(model))) continue;
-      choices.set(`${model} ${textPrice(facts, profile)?.usd}`, { model, profile });
+      if (!model || (task === 'vision' && !seesImages(profile, model))) continue;
+      choices.set(`${model} ${priceOf(profile)?.usd}`, { model, profile });
     }
     if (choices.size === 0 && !facts.text.configured) choices.set('', { model: 'unset', profile: 'balanced' });
     return [...choices.values()].map(({ model, profile }) => ({
       id: `gateway-${task === 'vision' ? 'vision' : 'text'}-${profile}`, executor: 'gateway', provider: facts.text.provider, model, variant: profile,
       state: facts.text.configured ? 'ready' : 'not_configured', endpoint: '/api/ai/generate', requires_scope: 'ai:generate',
-      quality: quality[profile], commercial_use: 'yes', unit: entry.unit, price: textPrice(facts, profile),
+      quality: quality[profile], commercial_use: 'yes', unit: entry.unit, price: priceOf(profile),
     }));
   }
   if (entry.gateway === 'media-image' || entry.gateway === 'media-video') {
     const kind = entry.gateway === 'media-image' ? 'image' : 'video';
     return facts.media.models.filter((m) => m.kind === kind).map((m) => ({
-      id: `gateway-${m.id}`, executor: 'gateway', provider: m.provider, model: m.provider_model,
+      id: `gateway-${m.id}`, executor: 'gateway', provider: m.provider, model: m.provider_model, model_id: m.id,
       state: !m.enabled || !m.provider_on ? 'disabled' : facts.media.configured ? 'ready' : 'not_configured',
       endpoint: '/api/ai/media/requests', requires_scope: `ai:${kind}`, quality: 3, commercial_use: 'yes', privacy_classes: m.privacy_classes, unit: entry.unit,
       limits: kind === 'image' ? { min: 1, max: m.max_n } : { allowed: m.seconds },
@@ -266,10 +289,11 @@ export function capabilityOptions(task: string, facts: GatewayFacts, registry: C
     ...(o.settings ? { settings: o.settings } : {}),
     state: o.metadata_only ? 'metadata_only' : o.executor === 'local' ? 'caller_reported' : external.has(o.provider) ? 'ready' : 'disabled',
     quality: o.quality, licence: o.licence, commercial_use: o.commercial_use,
-    unit: entry.unit, ...(o.limits ? { limits: o.limits } : {}), price: o.price ?? null,
+    unit: entry.unit, ...(o.limits ? { limits: o.limits } : {}), ...(o.needs ? { needs: o.needs } : {}),
+    ...(o.units_from_file ? { units_from_file: true } : {}), price: o.price ?? null,
     ...(o.note ? { note: o.note } : {}),
   }));
-  return [...listed, ...gatewayOptions(task, entry, facts, registry.vision_models)];
+  return [...listed, ...gatewayOptions(task, entry, facts, registry)];
 }
 
 export function capabilitySnapshot(facts: GatewayFacts, registry: CapabilityRegistry = DEFAULT_CAPABILITY_REGISTRY): Record<string, unknown> {
@@ -353,7 +377,7 @@ function unitsFit(o: CapabilityOption, units: number): boolean {
 
 /** The amount asked for, or the smallest one this option makes. */
 function unitsOf(o: CapabilityOption, input: CapabilityPlanInput): number {
-  return input.units ?? (o.limits?.allowed ? Math.min(...o.limits.allowed) : Math.max(1, o.limits?.min ?? 1));
+  return input.units ?? (o.limits?.allowed ? Math.min(...o.limits.allowed) : o.limits?.min ?? 1);
 }
 
 function skipReason(o: CapabilityOption, input: CapabilityPlanInput, caller: CapabilityCaller): CapabilitySkip | null {
@@ -371,6 +395,7 @@ function skipReason(o: CapabilityOption, input: CapabilityPlanInput, caller: Cap
   }
   if (input.commercial && o.commercial_use !== 'yes') return 'commercial_use';
   if (o.executor === 'local') return null;
+  if (o.units_from_file && input.units === undefined && input.estimate_usd === undefined) return 'no_price';
   const usd = estimateUsd(o, unitsOf(o, input), input.estimate_usd);
   if (usd === null) return 'no_price';
   // A paid route always needs an explicit allowance, even when its estimate rounds to nothing.
@@ -409,7 +434,7 @@ export function planCapability(
   fits.sort(compare(input));
   const view = (o: CapabilityOption) => ({
     option: o.id, executor: o.executor, provider: o.provider, model: o.model,
-    ...(o.tool ? { tool: o.tool } : {}), ...(o.settings ? { settings: o.settings } : {}), ...(o.variant ? { variant: o.variant } : {}), ...(o.endpoint ? { endpoint: o.endpoint } : {}),
+    ...(o.tool ? { tool: o.tool } : {}), ...(o.settings ? { settings: o.settings } : {}), ...(o.needs ? { needs: o.needs } : {}), ...(o.model_id ? { model_id: o.model_id } : {}), ...(o.variant ? { variant: o.variant } : {}), ...(o.endpoint ? { endpoint: o.endpoint } : {}),
     units: unitsOf(o, input), unit: o.unit, estimated_usd: estimateUsd(o, unitsOf(o, input), input.estimate_usd), commercial_use: o.commercial_use, ...(o.licence ? { licence: o.licence } : {}),
   });
   return {

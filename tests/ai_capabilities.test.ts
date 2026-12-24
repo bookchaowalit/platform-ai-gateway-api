@@ -209,6 +209,29 @@ test('SPEC-007 AC-14 an option fits its task and says how to run it', () => {
   assert.deepEqual(ids('text_generation', textOnly), ['gateway-text-quality']);
 });
 
+test('SPEC-007 AC-16 a plan can be run as it is given: model id, needed settings, length of the file', () => {
+  const f = facts({ AI_CAPABILITY_EXTERNAL_PROVIDERS: 'fal' }, [IMAGE]);
+  const ask = { policy: 'custom', max_usd: 1, privacy_class: 'internal' };
+  assert.equal(plan({ ...ask, task: 'image_generation', option: 'gateway-openai-image' }, f).selected.model_id, 'openai-image');
+  assert.ok(plan({ ...ask, task: 'lora_image_generation', option: 'local-sdxl-with-lora', installed: ['local-sdxl-with-lora'] }, f).selected.needs.LORA);
+  for (const [task, option] of [['lip_sync', 'fal-sync-2'], ['video_sound', 'fal-mmaudio']]) {
+    assert.equal(reason(plan({ ...ask, task, option }, f), option), 'no_price');
+    assert.equal(plan({ ...ask, task, option, units: 10 }, f).selected.option, option);
+  }
+  assert.equal(reason(plan({ ...ask, task: 'lip_sync', option: 'fal-sync-2', units: 10, max_usd: 0.1 }, f), 'fal-sync-2'), 'over_max_usd');
+  assert.equal(plan({ ...ask, task: 'sound_effects', option: 'fal-elevenlabs-sfx', max_usd: 0.001 }, f).selected.units, 0.5);
+  assert.equal(reason(plan({ task: 'image_generation', units: 9, installed: ['local-sdxl'] }, f), 'local-sdxl'), 'units');
+  assert.equal(reason(plan({ task: 'video_editing', units: 61, installed: ['local-wan-vace-edit'] }, f), 'local-wan-vace-edit'), 'units');
+  assert.equal(reason(plan({ task: 'dubbing', commercial: true, installed: ['local-chatterbox'] }, f), 'local-chatterbox'), 'commercial_use');
+  // A text-only fallback never gets the image, so it is not counted either.
+  const second = facts();
+  second.text.fallback_models = { fast: 'openai/gpt-oss-120b', balanced: 'openai/gpt-oss-120b', quality: 'openai/gpt-oss-120b' };
+  const cost = (task: string) => plan({ ...ask, policy: 'premium', task }, second).selected.estimated_usd;
+  assert.equal(cost('text_generation'), 2 * cost('vision'));
+  second.text.fallback_models = { fast: 'unknown', balanced: 'unknown', quality: 'unknown' };
+  assert.equal(plan({ ...ask, policy: 'premium', task: 'vision' }, second).selected, null);
+});
+
 test('SPEC-007 a minimum charge counts for a short job', () => {
   const option = capabilityOptions('lip_sync', facts()).find((o) => o.id === 'fal-latentsync')!;
   assert.equal(estimateUsd(option, 3), 0.2);
@@ -222,13 +245,14 @@ test('SPEC-007 AC-11 over HTTP: api:read reads and plans, nobody else does, and 
   const dir = mkdtempSync(join(tmpdir(), 'capabilities-'));
   const store = openTelemetryStore(join(dir, 'gateway.sqlite'), loadTelemetryMigration());
   const lines: unknown[] = [];
+  const env: NodeJS.ProcessEnv = {
+    API_TOKENS_JSON: JSON.stringify([
+      { subject: 'prod-wsl', token_hash: hash(reader), scopes: ['api:read', 'ai:image'] },
+      { subject: 'writer', token_hash: hash(writer), scopes: ['ai:generate'] },
+    ]),
+  };
   const service = createAiGatewayService({
-    env: {
-      API_TOKENS_JSON: JSON.stringify([
-        { subject: 'prod-wsl', token_hash: hash(reader), scopes: ['api:read'] },
-        { subject: 'writer', token_hash: hash(writer), scopes: ['ai:generate'] },
-      ]),
-    },
+    env,
     store,
     log: (line) => lines.push(line),
     mediaHousekeepingMs: 0,
@@ -257,6 +281,10 @@ test('SPEC-007 AC-11 over HTTP: api:read reads and plans, nobody else does, and 
     // A read token on a gateway with no budget: a paid route is out even with money allowed.
     const paid = asAny(await (await call('/api/ai/capabilities/plan', reader, { task: 'image_generation', policy: 'premium', max_usd: 5, privacy_class: 'public' })).json());
     assert.equal(paid.selected, null);
+    env.AI_GATEWAY_MEDIA_MONTHLY_BUDGET_USD = '5'; // the media cap alone is not a monthly budget
+    env.AI_GATEWAY_MEDIA_PROVIDERS = 'openai';
+    const capped = asAny(await (await call('/api/ai/capabilities/plan', reader, { task: 'image_generation', policy: 'premium', max_usd: 5, privacy_class: 'public' })).json());
+    assert.equal(capped.selected, null);
     const bad = await call('/api/ai/capabilities/plan', reader, { task: 'nope' });
     assert.equal(bad.status, 400);
     assert.equal(asAny(await bad.json()).code, 'unknown_task');

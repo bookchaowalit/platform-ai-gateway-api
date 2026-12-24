@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import capabilityRegistry from '../platform/ai-capability-registry.json' with { type: 'json' };
 import { AiBudgetError, type AiBudgetGuard, type AiDurableBudgetGuard } from './ai_budget.js';
 import type { AiAttemptAdmission, AiAttemptReservation } from './ai_shared_admission.js';
 import { InvalidAiRequest, messageText, parseJsonSchemaFormat, parseMessages, parseProviderToolCalls, parseTools, type GatewayToolCall } from './ai_tools.js';
@@ -1074,7 +1075,10 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     && (!config.fallbackTarget.secondProvider || privateRoutes.secondProviderAttested);
   // SPEC-006 AC-11: a second provider may not serve the Responses API or web search, so the answer
   // route falls back only to a model on the same provider.
-  const fallbackModel = subjectModel || (request.privacyClass === 'private' && !privateFallbackAllowed)
+  // SPEC-007 AC-16: an image is never sent to a fallback model known to read text only.
+  const imageFallbackAllowed = request.imageCount === 0
+    || !capabilityRegistry.text_only_models.includes(config.fallbackModels[request.profile] ?? '');
+  const fallbackModel = subjectModel || !imageFallbackAllowed || (request.privacyClass === 'private' && !privateFallbackAllowed)
     || (request.answer && config.fallbackTarget.secondProvider)
     ? null
     : config.fallbackModels[request.profile];

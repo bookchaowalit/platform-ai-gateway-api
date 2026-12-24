@@ -48,6 +48,22 @@ test('AC-05 forwards a data-url image', async () => {
   }
 });
 
+test('SPEC-007 AC-16 an image goes never to a fallback model known to read text only', async () => {
+  const tried = async (fallback: string, withImage: boolean) => {
+    const provider = fakeProvider(() => new Response('overloaded', { status: 500 }));
+    try {
+      const content = withImage ? userWith(text('x'), image(pngDataUrl())) : { role: 'user', content: 'x' };
+      await assert.rejects(() => generateAi({ ...base, messages: [content] }, configuredEnv({ AI_GATEWAY_FALLBACK_MODEL: fallback })));
+      return provider.bodies.map((b) => b.model);
+    } finally {
+      provider.restore();
+    }
+  };
+  assert.equal((await tried('openai/gpt-oss-120b', true)).length, 1);
+  assert.equal((await tried('openai/gpt-oss-120b', false)).length, 2);
+  assert.equal((await tried('gpt-6-luna', true)).at(-1), 'gpt-6-luna');
+});
+
 test('AC-05 rejects remote and malformed images', async () => {
   const env = configuredEnv();
   const bad = [

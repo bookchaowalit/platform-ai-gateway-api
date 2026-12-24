@@ -1,7 +1,13 @@
 {
   "schema_version": "solo-empire.ai-capability-registry.v1",
   "updated_at": "2026-12-25",
-  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at. settings are the exact settings the tool needs to run that model. varies marks a price that depends on size, frames or steps: it is planned only with the caller's own estimate_usd. vision_models are the gateway text models known to take images. unit is what a plan counts for the task: pictures, seconds of one clip, runs or requests. limits are the only amounts the tool takes.",
+  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at. settings are the exact settings the tool needs to run that model. varies marks a price that depends on size, frames or steps: it is planned only with the caller's own estimate_usd. vision_models are the gateway text models known to take images. unit is what a plan counts for the task: pictures, seconds of one clip, runs or requests. limits are the only amounts the tool takes. needs names a setting only the caller can fill in. units_from_file: the amount is the length of the caller's own file, so a paid plan must be told it. text_only_models can never read an image: such a fallback is not tried with one.",
+  "vision_models": [
+    "gpt-6-luna"
+  ],
+  "text_only_models": [
+    "openai/gpt-oss-120b"
+  ],
   "tasks": {
     "text_generation": {
       "label": "Text and structured output",
@@ -52,7 +58,11 @@
           "tool": "gen",
           "quality": 2,
           "licence": "CreativeML OpenRAIL++-M",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "limits": {
+            "min": 1,
+            "max": 8
+          }
         }
       }
     },
@@ -68,7 +78,14 @@
           "quality": 2,
           "licence": "CreativeML OpenRAIL++-M",
           "commercial_use": "yes",
-          "note": "needs LORA=<name> of a LoRA made by prod lora"
+          "note": "needs LORA=<name> of a LoRA made by prod lora",
+          "limits": {
+            "min": 1,
+            "max": 8
+          },
+          "needs": {
+            "LORA": "a name made by prod lora"
+          }
         },
         "fal-flux-lora": {
           "executor": "external",
@@ -84,7 +101,14 @@
             "source": "platform-infra-kit operations/production/wsl/prod_lora.py (about, 0.035 a megapixel)",
             "varies": true
           },
-          "note": "needs LORA=<name> of a LoRA made by prod ai lora"
+          "note": "needs LORA=<name> of a LoRA made by prod ai lora",
+          "limits": {
+            "min": 1,
+            "max": 8
+          },
+          "needs": {
+            "LORA": "a name made by prod ai lora"
+          }
         }
       }
     },
@@ -99,7 +123,11 @@
           "tool": "edit",
           "quality": 2,
           "licence": "CreativeML OpenRAIL++-M",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "limits": {
+            "min": 1,
+            "max": 6
+          }
         }
       }
     },
@@ -284,7 +312,11 @@
           "tool": "edit",
           "quality": 2,
           "licence": "Apache-2.0",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "limits": {
+            "min": 0.1,
+            "max": 60
+          }
         },
         "fal-void": {
           "executor": "external",
@@ -303,6 +335,10 @@
           },
           "settings": {
             "CLOUD": "1"
+          },
+          "limits": {
+            "min": 0.1,
+            "max": 60
           }
         }
       }
@@ -327,7 +363,8 @@
           },
           "settings": {
             "MODEL": "latentsync"
-          }
+          },
+          "units_from_file": true
         },
         "fal-sync-2": {
           "executor": "external",
@@ -344,7 +381,8 @@
           },
           "settings": {
             "MODEL": "sync"
-          }
+          },
+          "units_from_file": true
         }
       }
     },
@@ -390,8 +428,8 @@
           "tool": "dub",
           "quality": 2,
           "licence": "MIT",
-          "commercial_use": "yes",
-          "note": "takes a video or a recording, not a script"
+          "commercial_use": "check",
+          "note": "takes a video or a recording, not a script; Thai (TO=th) is spoken by F5-TTS-THAI, whose licence needs a check"
         }
       }
     },
@@ -452,7 +490,8 @@
           "limits": {
             "min": 1,
             "max": 30
-          }
+          },
+          "units_from_file": true
         }
       }
     },
@@ -468,7 +507,11 @@
           "quality": 2,
           "licence": "MIT",
           "commercial_use": "yes",
-          "metadata_only": true
+          "metadata_only": true,
+          "limits": {
+            "min": 10,
+            "max": 600
+          }
         }
       }
     },
@@ -525,7 +568,10 @@
           "tool": "lora",
           "quality": 2,
           "licence": "CreativeML OpenRAIL++-M",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "needs": {
+            "NAME": "a name for the new LoRA"
+          }
         },
         "fal-flux-lora-training": {
           "executor": "external",
@@ -540,12 +586,12 @@
             "usd": 2,
             "source": "platform-infra-kit operations/production/wsl/prod_lora.py (1000 steps)",
             "varies": true
+          },
+          "needs": {
+            "NAME": "a name for the new LoRA"
           }
         }
       }
     }
-  },
-  "vision_models": [
-    "gpt-6-luna"
-  ]
+  }
 }

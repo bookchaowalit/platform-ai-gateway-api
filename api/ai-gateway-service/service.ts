@@ -589,9 +589,9 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
       const input = parseCapabilityPlan(body);
       const decision = planCapability(input, facts, {
         scopes: result.scopes ?? [],
-        affords: (kind, usd) => (kind === 'text'
-          ? gatewayBudgetUsd() > 0 && usd <= gatewayBudgetUsd()
-          : checkMediaBudget(store.db, env, { subject: String(result.subject), workspace: result.workspace }, usd).ok),
+        // Every route needs the overall budget; media has its own cap on top.
+        affords: (kind, usd) => gatewayBudgetUsd() > 0 && usd <= gatewayBudgetUsd() && (kind === 'text'
+          || checkMediaBudget(store.db, env, { subject: String(result.subject), workspace: result.workspace }, usd).ok),
       });
       const selected = decision.selected as { option: string; estimated_usd: number } | null;
       log({
