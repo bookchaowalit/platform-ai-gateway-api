@@ -236,10 +236,14 @@ export function createMediaHttp(deps: MediaHttpDeps): MediaHttp {
       configured: problems().length === 0,
       models: Object.entries(registry.models).map(([id, m]) => {
         const prices = Object.values(m.pricing.usd);
+        const taken = registry.providers[m.provider]?.privacy_classes ?? [];
         return {
           id, kind: m.kind, provider: m.provider, provider_model: m.provider_model, enabled: m.enabled,
           provider_on: providers.has(m.provider) && (allowed === undefined || allowed.includes(id)),
-          max_usd: prices.length ? Math.max(...prices) : null,
+          // As routeMediaGeneration: twice the price is reserved when the provider reports the cost.
+          max_usd: prices.length ? Math.max(...prices) * (m.pricing.cost_source === 'provider' ? 2 : 1) : null,
+          max_n: m.capabilities.max_n ?? 1, seconds: m.capabilities.seconds ?? [],
+          privacy_classes: registry.policy.external_privacy_classes.filter((c) => taken.includes(c)),
         };
       }),
     };

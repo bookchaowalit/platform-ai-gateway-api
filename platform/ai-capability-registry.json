@@ -1,20 +1,23 @@
 {
   "schema_version": "solo-empire.ai-capability-registry.v1",
   "updated_at": "2026-12-25",
-  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at. settings are the exact settings the tool needs to run that model. varies marks a price that depends on size, frames or steps: it is planned only with the caller's own estimate_usd. vision_models are the gateway text models known to take images.",
+  "description": "SPEC-007. What each AI task can run on: the gateway's own routes, models on the owner's GPU machine (prod) and paid models prod can call. Listing an option runs nothing and enables nothing: a paid provider needs AI_CAPABILITY_EXTERNAL_PROVIDERS and a caller max_usd above 0. quality (1-3) is a hand-set order, not a measurement. Prices are prod's own estimates, not checked with the provider on updated_at. settings are the exact settings the tool needs to run that model. varies marks a price that depends on size, frames or steps: it is planned only with the caller's own estimate_usd. vision_models are the gateway text models known to take images. unit is what a plan counts for the task: pictures, seconds of one clip, runs or requests. limits are the only amounts the tool takes.",
   "tasks": {
     "text_generation": {
       "label": "Text and structured output",
+      "unit": "request",
       "gateway": "text",
       "options": {}
     },
     "vision": {
       "label": "Image understanding",
+      "unit": "request",
       "gateway": "text",
       "options": {}
     },
     "post_caption": {
       "label": "Post text for a picture or video",
+      "unit": "run",
       "options": {
         "local-qwen3-posttext": {
           "executor": "local",
@@ -29,14 +32,17 @@
     },
     "embedding": {
       "label": "Embeddings",
+      "unit": "request",
       "options": {}
     },
     "reranking": {
       "label": "Reranking",
+      "unit": "request",
       "options": {}
     },
     "image_generation": {
       "label": "Image generation",
+      "unit": "image",
       "gateway": "media-image",
       "options": {
         "local-sdxl": {
@@ -52,6 +58,7 @@
     },
     "lora_image_generation": {
       "label": "Pictures with a taught product or look (LoRA)",
+      "unit": "image",
       "options": {
         "local-sdxl-with-lora": {
           "executor": "local",
@@ -83,6 +90,7 @@
     },
     "image_editing": {
       "label": "Image editing",
+      "unit": "image",
       "options": {
         "local-sdxl-inpaint": {
           "executor": "local",
@@ -97,6 +105,7 @@
     },
     "image_upscale": {
       "label": "Image upscale",
+      "unit": "image",
       "options": {
         "local-real-esrgan": {
           "executor": "local",
@@ -111,6 +120,7 @@
     },
     "background_removal": {
       "label": "Background removal",
+      "unit": "second",
       "options": {
         "local-birefnet": {
           "executor": "local",
@@ -143,6 +153,7 @@
     },
     "video_generation": {
       "label": "Video from words",
+      "unit": "second",
       "gateway": "media-video",
       "options": {
         "local-wan21": {
@@ -152,12 +163,22 @@
           "tool": "video",
           "quality": 1,
           "licence": "Apache-2.0",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "limits": {
+            "allowed": [
+              1,
+              2,
+              3,
+              4,
+              5
+            ]
+          }
         }
       }
     },
     "image_to_video": {
       "label": "Video from a picture",
+      "unit": "second",
       "options": {
         "local-wan-vace": {
           "executor": "local",
@@ -169,6 +190,15 @@
           "commercial_use": "yes",
           "settings": {
             "AI": "1"
+          },
+          "limits": {
+            "allowed": [
+              1,
+              2,
+              3,
+              4,
+              5
+            ]
           }
         },
         "fal-kling-25-turbo": {
@@ -183,14 +213,16 @@
             "unit": "second",
             "usd": 0.07,
             "minimum_usd": 0.35,
-            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py",
-            "allowed_units": [
-              5,
-              10
-            ]
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
           },
           "settings": {
             "MODEL": "kling"
+          },
+          "limits": {
+            "allowed": [
+              5,
+              10
+            ]
           }
         },
         "fal-wan22-480p": {
@@ -204,14 +236,16 @@
           "price": {
             "unit": "second",
             "usd": 0.04,
-            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py",
-            "allowed_units": [
-              5,
-              10
-            ]
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
           },
           "settings": {
             "MODEL": "wan480"
+          },
+          "limits": {
+            "allowed": [
+              5,
+              10
+            ]
           }
         },
         "fal-wan22-720p": {
@@ -225,20 +259,23 @@
           "price": {
             "unit": "second",
             "usd": 0.08,
-            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py",
-            "allowed_units": [
-              5,
-              10
-            ]
+            "source": "platform-infra-kit operations/production/wsl/prod_i2v.py"
           },
           "settings": {
             "MODEL": "wan"
+          },
+          "limits": {
+            "allowed": [
+              5,
+              10
+            ]
           }
         }
       }
     },
     "video_editing": {
       "label": "Video editing (take a thing out)",
+      "unit": "second",
       "options": {
         "local-wan-vace-edit": {
           "executor": "local",
@@ -272,6 +309,7 @@
     },
     "lip_sync": {
       "label": "Lip sync",
+      "unit": "second",
       "options": {
         "fal-latentsync": {
           "executor": "external",
@@ -312,6 +350,7 @@
     },
     "speech_to_text": {
       "label": "Speech to text",
+      "unit": "second",
       "gateway": "transcription-routing",
       "options": {
         "local-whisper": {
@@ -327,6 +366,7 @@
     },
     "text_to_speech": {
       "label": "Text to speech",
+      "unit": "run",
       "options": {
         "local-f5-tts-thai": {
           "executor": "local",
@@ -336,7 +376,13 @@
           "quality": 2,
           "licence": "CC-BY-4.0 on its card, trained from CC-BY-NC-4.0 weights",
           "commercial_use": "check"
-        },
+        }
+      }
+    },
+    "dubbing": {
+      "label": "Dubbing into another language",
+      "unit": "run",
+      "options": {
         "local-chatterbox": {
           "executor": "local",
           "provider": "prod-wsl",
@@ -345,12 +391,13 @@
           "quality": 2,
           "licence": "MIT",
           "commercial_use": "yes",
-          "note": "used by dubbing; not a stand-alone voice-over tool"
+          "note": "takes a video or a recording, not a script"
         }
       }
     },
     "sound_effects": {
       "label": "Sound effects from words",
+      "unit": "second",
       "options": {
         "local-moss-sfx": {
           "executor": "local",
@@ -359,7 +406,11 @@
           "tool": "sound",
           "quality": 2,
           "licence": "Apache-2.0",
-          "commercial_use": "yes"
+          "commercial_use": "yes",
+          "limits": {
+            "min": 1,
+            "max": 30
+          }
         },
         "fal-elevenlabs-sfx": {
           "executor": "external",
@@ -373,12 +424,17 @@
             "unit": "second",
             "usd": 0.002,
             "source": "platform-infra-kit operations/production/wsl/prod_sfx.py"
+          },
+          "limits": {
+            "min": 0.5,
+            "max": 22
           }
         }
       }
     },
     "video_sound": {
       "label": "Sound made to fit a video",
+      "unit": "second",
       "options": {
         "fal-mmaudio": {
           "executor": "external",
@@ -392,12 +448,17 @@
             "unit": "second",
             "usd": 0.001,
             "source": "platform-infra-kit operations/production/wsl/prod_sfx.py"
+          },
+          "limits": {
+            "min": 1,
+            "max": 30
           }
         }
       }
     },
     "music": {
       "label": "Music (listed only)",
+      "unit": "second",
       "options": {
         "local-ace-step": {
           "executor": "local",
@@ -413,6 +474,7 @@
     },
     "model_3d": {
       "label": "3D model from a picture",
+      "unit": "run",
       "options": {
         "local-triposr": {
           "executor": "local",
@@ -439,6 +501,7 @@
     },
     "rig_3d": {
       "label": "3D rigging",
+      "unit": "run",
       "options": {
         "local-unirig": {
           "executor": "local",
@@ -453,6 +516,7 @@
     },
     "model_training": {
       "label": "Teach a look or product (LoRA)",
+      "unit": "run",
       "options": {
         "local-sdxl-lora": {
           "executor": "local",

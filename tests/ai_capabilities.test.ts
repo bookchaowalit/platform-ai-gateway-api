@@ -21,11 +21,11 @@ const FULL: CapabilityCaller = { scopes: ['ai:generate', 'ai:image', 'ai:video']
 function facts(env: NodeJS.ProcessEnv = {}, media: GatewayFacts['media']['models'] = []): GatewayFacts {
   return {
     env: { AI_GATEWAY_INPUT_USD_PER_1K: '0.001', AI_GATEWAY_OUTPUT_USD_PER_1K: '0.002', ...env },
-    text: { configured: true, provider: 'openai', models: { fast: 'gpt-6-luna', balanced: 'gpt-6-luna', quality: 'gpt-6-luna' }, default_token_budget: 4000, own_rates: {} },
+    text: { configured: true, provider: 'openai', models: { fast: 'gpt-6-luna', balanced: 'gpt-6-luna', quality: 'gpt-6-luna' }, default_token_budget: 4000, own_rates: {}, fallback_models: { fast: null, balanced: null, quality: null } },
     media: { configured: true, models: media },
   };
 }
-const IMAGE = { id: 'openai-image', kind: 'image' as const, provider: 'openai', provider_model: 'gpt-image-1.5', enabled: true, provider_on: true, max_usd: 0.21 };
+const IMAGE = { id: 'openai-image', kind: 'image' as const, provider: 'openai', provider_model: 'gpt-image-1.5', enabled: true, provider_on: true, max_usd: 0.21, max_n: 4, seconds: [], privacy_classes: ['public', 'internal'] };
 const plan = (body: Record<string, unknown>, f = facts(), caller = FULL) => asAny(planCapability(parseCapabilityPlan(body), f, caller));
 const reason = (result: any, option: string) => result.skipped.find((s: any) => s.option === option)?.reason;
 
@@ -118,7 +118,13 @@ test('SPEC-007 AC-07 gateway routes need the scope, the budget and a known price
   // A limit of 4000: up to 48000 bytes in and 4000 out.
   assert.equal(plan(text).selected.estimated_usd, 0.056);
   // A first try that failed can be billed too, so the fallback comes on top.
-  assert.equal(plan(text, facts({ AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K: '0.001', AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: '0.01' })).selected.estimated_usd, 0.144);
+  const twice = facts({ AI_GATEWAY_FALLBACK_INPUT_USD_PER_1K: '0.001', AI_GATEWAY_FALLBACK_OUTPUT_USD_PER_1K: '0.01' });
+  assert.equal(plan(text, twice).selected.estimated_usd, 0.056); // rates, but no fallback model
+  twice.text.fallback_models.quality = 'other';
+  assert.equal(plan({ ...text, policy: 'premium' }, twice).selected.estimated_usd, 0.144);
+  const same = facts();
+  same.text.fallback_models = { fast: 'other', balanced: 'other', quality: 'other' };
+  assert.equal(plan(text, same).selected.estimated_usd, 0.112); // no rates of its own: the main ones
   assert.equal(reason(plan(text, facts({ AI_GATEWAY_INPUT_USD_PER_1K: '' })), 'gateway-text-quality'), 'no_price');
   const own = facts();
   own.text.models.quality = 'big';
@@ -155,6 +161,10 @@ test('SPEC-007 AC-12 a price that depends on size needs the caller to count it',
   assert.equal(plan({ ...ask, estimate_usd: 0.4 }, f).selected.estimated_usd, 0.4);
   // The provider's minimum still counts, and our own routes keep their price card.
   assert.equal(plan({ ...ask, task: 'lip_sync', option: 'fal-latentsync', estimate_usd: 0.01 }, f).selected.estimated_usd, 0.2);
+  // A price that can be counted here is not lowered by the caller's count, only raised.
+  const kling = { ...ask, task: 'image_to_video', option: 'fal-kling-25-turbo', units: 10 };
+  assert.equal(reason(plan({ ...kling, max_usd: 0.35, estimate_usd: 0.35 }, f), 'fal-kling-25-turbo'), 'over_max_usd');
+  assert.equal(plan({ ...kling, max_usd: 1, estimate_usd: 0.8 }, f).selected.estimated_usd, 0.8);
   assert.equal(plan({ ...ask, task: 'image_generation', option: 'gateway-openai-image', units: 1, estimate_usd: 0.01 }, facts({}, [IMAGE])).selected.estimated_usd, 0.21);
 });
 
@@ -163,7 +173,25 @@ test('SPEC-007 AC-13 only amounts the tool can make are planned', () => {
   const ask = { policy: 'premium', max_usd: 5, privacy_class: 'public' };
   assert.equal(reason(plan({ ...ask, task: 'image_to_video', units: 1 }, f), 'fal-kling-25-turbo'), 'units');
   assert.equal(plan({ ...ask, task: 'image_to_video', units: 10 }, f).selected.option, 'fal-kling-25-turbo');
-  assert.equal(reason(plan({ ...ask, task: 'image_generation', units: 1.5 }, f), 'gateway-openai-image'), 'units');
+  const pictures = (units: number) => plan({ ...ask, task: 'image_generation', units, installed: ['local-sdxl'] }, f);
+  assert.equal(reason(pictures(1.5), 'gateway-openai-image'), 'units');
+  assert.equal(reason(pictures(1.5), 'local-sdxl'), 'units');
+  assert.equal(pictures(4).selected.option, 'gateway-openai-image');
+  assert.equal(pictures(5).selected.option, 'local-sdxl'); // the endpoint takes at most 4
+  assert.equal(reason(plan({ ...ask, task: 'sound_effects', units: 0.1 }, f), 'fal-elevenlabs-sfx'), 'units');
+  assert.equal(reason(plan({ ...ask, policy: 'custom', option: 'fal-kling-25-turbo', task: 'image_to_video', units: 3, estimate_usd: 1 }, f), 'fal-kling-25-turbo'), 'units');
+  // Nothing said about the amount: the smallest one the option makes.
+  const least = plan({ ...ask, task: 'image_to_video' }, f).selected;
+  assert.deepEqual([least.units, least.unit, least.estimated_usd], [5, 'second', 0.35]);
+});
+
+test('SPEC-007 AC-15 a gateway provider that takes public data only is not planned for internal', () => {
+  const f = facts({}, [{ ...IMAGE, privacy_classes: ['public'] }]);
+  const ask = { task: 'image_generation', policy: 'premium', max_usd: 1 };
+  assert.equal(reason(plan({ ...ask, privacy_class: 'internal' }, f), 'gateway-openai-image'), 'privacy');
+  assert.equal(plan({ ...ask, privacy_class: 'public' }, f).selected.option, 'gateway-openai-image');
+  const open = facts({}, [{ ...IMAGE, privacy_classes: ['public', 'internal', 'private'] }]);
+  assert.equal(reason(plan({ ...ask, privacy_class: 'private' }, open), 'gateway-openai-image'), 'privacy');
 });
 
 test('SPEC-007 AC-14 an option fits its task and says how to run it', () => {
@@ -173,6 +201,7 @@ test('SPEC-007 AC-14 an option fits its task and says how to run it', () => {
   const ids = (task: string, g = f) => capabilityOptions(task, g).map((o) => o.id);
   assert.ok(!ids('sound_effects').includes('fal-mmaudio')); // it needs a video
   assert.deepEqual(ids('video_sound'), ['fal-mmaudio']);
+  assert.ok(!ids('text_to_speech').includes('local-chatterbox')); // it takes a recording
   assert.deepEqual(ids('vision'), ['gateway-vision-quality']);
   const textOnly = facts();
   textOnly.text.models = { fast: 'words-only', balanced: 'words-only', quality: 'words-only' };

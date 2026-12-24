@@ -573,6 +573,7 @@ export function createAiGatewayService(options: AiGatewayServiceOptions): AiGate
         models: text.models,
         default_token_budget: text.limits.default_token_budget,
         own_rates: ownRates(privateRouteSubject(result)),
+        fallback_models: text.fallback_models,
       },
       media: media.facts(result),
     };
