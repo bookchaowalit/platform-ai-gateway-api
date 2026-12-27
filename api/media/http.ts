@@ -26,9 +26,9 @@ import { r2SignerFromEnv } from './r2.js';
 import { validateMediaGenerationRegistry, type MediaGenerationRegistry } from './registry.js';
 import defaultRegistryJson from '../../platform/media-generation-routing.json' with { type: 'json' };
 
-export const DEFAULT_MEDIA_REGISTRY = defaultRegistryJson as unknown as MediaGenerationRegistry;
+const DEFAULT_MEDIA_REGISTRY = defaultRegistryJson as unknown as MediaGenerationRegistry;
 
-export interface MediaHttpDeps {
+interface MediaHttpDeps {
   env: NodeJS.ProcessEnv;
   db: DatabaseSync;
   record: (event: AiTelemetryEvent) => void;
@@ -50,7 +50,7 @@ export interface MediaHttpDeps {
   admissionFor?: (authorization: string) => AiAttemptAdmission;
 }
 
-export interface MediaHttp {
+interface MediaHttp {
   handle(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<boolean>;
   status(result: WorkspaceAuthResult): Record<string, unknown>;
   facts(result: WorkspaceAuthResult): GatewayFacts['media'];

@@ -17,7 +17,7 @@ export type MediaMode = 'single' | 'compare';
 export type MediaOutputFormat = 'png' | 'jpeg' | 'webp';
 export const MEDIA_OUTPUT_FORMATS: ReadonlyArray<MediaOutputFormat> = ['png', 'jpeg', 'webp'];
 export type MediaPrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
-export type SkipReason =
+type SkipReason =
   | 'capability'
   | 'privacy'
   | 'no_credential'
@@ -27,7 +27,7 @@ export type SkipReason =
   | 'budget';
 
 /** Adapters the worker ships. `returns_urls` adapters must list the hosts their outputs come from. */
-export const KNOWN_MEDIA_ADAPTERS: Record<string, { returns_urls: boolean }> = {
+const KNOWN_MEDIA_ADAPTERS: Record<string, { returns_urls: boolean }> = {
   'openai-images': { returns_urls: false },
   // Cloudflare Workers AI through the worker's AI binding: base64 output, no key, no URLs.
   'workers-ai-images': { returns_urls: false },
@@ -48,7 +48,7 @@ export interface MediaProviderEntry {
   terms_checked_at: string;
 }
 
-export interface MediaOwnEval {
+interface MediaOwnEval {
   evaluated_at: string;
   votes: number;
   win_rate: number;
@@ -58,7 +58,7 @@ export interface MediaOwnEval {
   cost_per_accepted_usd?: number;
 }
 
-export interface MediaExtraParam {
+interface MediaExtraParam {
   type: 'integer' | 'number' | 'boolean' | 'string';
   min?: number;
   max?: number;
@@ -147,7 +147,7 @@ export interface MediaRouteContext {
   budgetAllows: (usd: number) => boolean;
 }
 
-export interface MediaRoutePick {
+interface MediaRoutePick {
   model_id: string;
   provider_id: string;
   provider_model: string;
@@ -158,7 +158,7 @@ export interface MediaRoutePick {
   mapped_params: Record<string, unknown>;
 }
 
-export interface MediaRouteResult {
+interface MediaRouteResult {
   selected: MediaRoutePick[];
   fallbacks: MediaRoutePick[];
   skipped: Array<{ model_id: string; reason: SkipReason }>;

@@ -19,11 +19,11 @@ import { z } from 'zod';
 import { ConfigError, ToolFailed, apiUrl, bearer, cleanToken, failure } from './ai-gateway-mcp.js';
 
 export const ASK_TOOL = 'ai_answer.ask';
-export const MAX_QUESTION_CHARS = 4_000;
+const MAX_QUESTION_CHARS = 4_000;
 
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
-export const AskArguments = z.strictObject({
+const AskArguments = z.strictObject({
   question: z.string().trim().min(1).max(MAX_QUESTION_CHARS)
     .describe('The question to answer from the live web. Public information only: never send private data.'),
   max_searches: z.number().int().min(1).max(5).optional().describe('Most web searches to run (default 3).'),
@@ -35,12 +35,12 @@ export const AskArguments = z.strictObject({
 type Env = Record<string, string | undefined>;
 
 /** EMPIRE_AI_ANSWER_TOKEN_FILE wins, so ai:search can live in its own token apart from the read-only one. */
-export function answerBearer(env: Env = process.env, home = homedir()): string {
+function answerBearer(env: Env = process.env, home = homedir()): string {
   const file = (env.EMPIRE_AI_ANSWER_TOKEN_FILE ?? '').trim();
   return file ? bearer({ ...env, EMPIRE_TOKEN: undefined, EMPIRE_TOKEN_FILE: file }, home) : bearer(env, home);
 }
 
-export interface Options {
+interface Options {
   baseUrl: string;
   token: () => string;
   fetchImpl?: typeof fetch;

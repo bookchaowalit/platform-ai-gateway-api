@@ -8,17 +8,17 @@
  */
 import { InvalidAiRequest } from './ai_tools.js';
 
-export const ANSWER_HARD_MAX_SEARCHES = 5;
-export const ANSWER_DEFAULT_MAX_SEARCHES = 3;
-export const ANSWER_MAX_DOMAINS = 20;
-export const ANSWER_MAX_CITATIONS = 20;
-export const ANSWER_MAX_URL_CHARS = 2_048;
-export const ANSWER_MAX_TITLE_CHARS = 300;
+const ANSWER_HARD_MAX_SEARCHES = 5;
+const ANSWER_DEFAULT_MAX_SEARCHES = 3;
+const ANSWER_MAX_DOMAINS = 20;
+const ANSWER_MAX_CITATIONS = 20;
+const ANSWER_MAX_URL_CHARS = 2_048;
+const ANSWER_MAX_TITLE_CHARS = 300;
 /** OpenAI bills search content as input tokens; reserve this many per search unless configured. */
-export const ANSWER_DEFAULT_SEARCH_INPUT_TOKENS = 8_000;
+const ANSWER_DEFAULT_SEARCH_INPUT_TOKENS = 8_000;
 
 /** Body fields /api/ai/answer accepts; anything else is refused (SPEC-006 AC-10). */
-export const ANSWER_FIELDS = new Set([
+const ANSWER_FIELDS = new Set([
   'route', 'prompt_version', 'profile', 'privacy_class', 'token_budget', 'max_output_tokens', 'reasoning_effort', 'messages', 'search',
 ]);
 

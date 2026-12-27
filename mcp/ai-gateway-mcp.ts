@@ -111,7 +111,7 @@ export function bearer(env: Env = process.env, home = homedir()): string {
   return read(fallback);
 }
 
-export interface Options {
+interface Options {
   baseUrl: string;
   token: () => string;
   fetchImpl?: typeof fetch;

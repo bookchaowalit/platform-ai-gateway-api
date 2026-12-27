@@ -17,35 +17,35 @@ import {
 import { readBoundedResponseJson, ResponseBodyTooLarge } from './response_json.js';
 
 export const AI_GATEWAY_CONTRACT = 'solo-empire.ai-gateway.v1';
-export const AI_TELEMETRY_CONTRACT = 'solo-empire.ai-telemetry.v1';
-export const AI_RESPONSE_LANGUAGE = 'th' as const;
-export const AI_RESPONSE_LANGUAGE_POLICY_VERSION = 'solo-empire.ai-response-language.th-v1';
-export const AI_RESPONSE_LANGUAGE_SYSTEM_MESSAGE = [
+const AI_TELEMETRY_CONTRACT = 'solo-empire.ai-telemetry.v1';
+const AI_RESPONSE_LANGUAGE = 'th' as const;
+const AI_RESPONSE_LANGUAGE_POLICY_VERSION = 'solo-empire.ai-response-language.th-v1';
+const AI_RESPONSE_LANGUAGE_SYSTEM_MESSAGE = [
   'ภาษาหลักของคำตอบ: ภาษาไทย',
   'ตอบผู้ใช้เป็นภาษาไทยสำหรับคำอธิบาย สรุป สถานะ คำถาม แผนงาน คำเตือน และ handoff',
   'คง code, commands, file paths, identifiers, logs, protocol fields และข้อความที่อ้างคำพูดไว้ตามต้นฉบับเมื่อการแปลทำให้ความถูกต้องลดลง',
   'ใช้ภาษาอื่นเฉพาะเมื่อผู้ใช้ขอภาษาอื่นอย่างชัดเจนสำหรับคำตอบหรือ artifact นั้น',
 ].join('\n');
 
-export type AiProfile = 'fast' | 'balanced' | 'quality';
-export type AiPrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
-export type AiMessageRole = 'system' | 'user' | 'assistant';
-export type AiResponseFormat = 'text' | 'json_object' | 'json_schema';
-export type AiTokenParam = 'max_tokens' | 'max_completion_tokens';
-export type AiErrorCostPolicy = 'unknown' | 'bounded';
+type AiProfile = 'fast' | 'balanced' | 'quality';
+type AiPrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
+type AiMessageRole = 'system' | 'user' | 'assistant';
+type AiResponseFormat = 'text' | 'json_object' | 'json_schema';
+type AiTokenParam = 'max_tokens' | 'max_completion_tokens';
+type AiErrorCostPolicy = 'unknown' | 'bounded';
 
-export interface AiMessage {
+interface AiMessage {
   role: AiMessageRole;
   content: string;
 }
 
-export interface AiContentPart {
+interface AiContentPart {
   type: 'text' | 'image';
   text?: string;
   data_url?: string;
 }
 
-export interface AiGenerateRequest {
+interface AiGenerateRequest {
   route: string;
   /** Optional per-request reasoning effort; overrides AI_GATEWAY_REASONING_EFFORT for this call only. */
   reasoning_effort?: string;
@@ -63,7 +63,7 @@ export interface AiGenerateRequest {
   response_format?: { type: AiResponseFormat; json_schema?: Record<string, unknown> };
 }
 
-export interface AiUsage {
+interface AiUsage {
   input_tokens: number | null;
   output_tokens: number | null;
   total_tokens: number | null;
@@ -87,7 +87,7 @@ export interface AiTelemetryEvent {
   metadata: Record<string, string | number | boolean | null>;
 }
 
-export interface AiGenerateResponse {
+interface AiGenerateResponse {
   contract: typeof AI_GATEWAY_CONTRACT;
   run_id: string;
   status: 'success' | 'budget_exceeded';
@@ -112,7 +112,7 @@ export interface AiGenerateResponse {
   estimated_cost_usd: number | null;
 }
 
-export interface AiGatewayStatus {
+interface AiGatewayStatus {
   contract: typeof AI_GATEWAY_CONTRACT;
   response_language: typeof AI_RESPONSE_LANGUAGE;
   configured: boolean;
@@ -190,7 +190,7 @@ export interface AiGenerateOptions {
 }
 
 /** primary_error_class recorded on probe rows, so fallback counters can leave them out. */
-export const FALLBACK_PROBE_ERROR_CLASS = 'fallback_probe';
+const FALLBACK_PROBE_ERROR_CLASS = 'fallback_probe';
 
 export class AiGatewayError extends Error {
   readonly status: number;
@@ -324,13 +324,13 @@ function optionalModel(value: string | undefined, fallback: string | null, label
   return candidate;
 }
 
-export interface SubjectModel {
+interface SubjectModel {
   model: string;
   inputRatePer1k: number;
   outputRatePer1k: number;
 }
 
-export type SubjectModels = Map<string, Partial<Record<AiProfile, SubjectModel>>>;
+type SubjectModels = Map<string, Partial<Record<AiProfile, SubjectModel>>>;
 
 const SUBJECT_MODEL_SUBJECT = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/; // same as API_TOKENS_JSON subjects
 const SUBJECT_MODEL_KEYS = new Set(['model', 'input_usd_per_1k', 'output_usd_per_1k']);
@@ -702,7 +702,7 @@ function flagOn(raw: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((raw || '').trim().toLowerCase());
 }
 
-export interface PrivateRouteConfig {
+interface PrivateRouteConfig {
   state: 'unset' | 'ok' | 'invalid';
   routes: Map<string, Set<string>>;
   providerAttested: boolean;
@@ -715,7 +715,7 @@ export interface PrivateRouteConfig {
  * SPEC-002 AC-07. AI_GATEWAY_PRIVATE_ROUTES_JSON maps a token subject to the routes that may carry
  * privacy_class "private". Any malformed value disables every private route (fail closed).
  */
-export function readPrivateRoutes(env: NodeJS.ProcessEnv = process.env): PrivateRouteConfig {
+function readPrivateRoutes(env: NodeJS.ProcessEnv = process.env): PrivateRouteConfig {
   const base = {
     providerAttested: flagOn(env.AI_GATEWAY_PROVIDER_PRIVATE_DATA_ATTESTED),
     fallbackAttested: flagOn(env.AI_GATEWAY_FALLBACK_PRIVATE_DATA_ATTESTED),

@@ -9,7 +9,7 @@
 const encoder = new TextEncoder();
 const subtle = globalThis.crypto.subtle;
 
-export interface PresignOptions {
+interface PresignOptions {
   host: string;
   /** Already-encoded absolute path, e.g. `/bucket/images/a.png`. */
   path: string;
@@ -38,7 +38,7 @@ function rfc3986(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-export function encodeObjectPath(bucket: string, key: string): string {
+function encodeObjectPath(bucket: string, key: string): string {
   return `/${rfc3986(bucket)}/${key.split('/').map(rfc3986).join('/')}`;
 }
 
@@ -68,7 +68,7 @@ export async function presignS3Get(options: PresignOptions): Promise<string> {
   return `https://${options.host}${options.path}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
-export interface MediaUrlSigner {
+interface MediaUrlSigner {
   signGetUrl: (objectKey: string) => Promise<{ url: string; expires_at: string }>;
 }
 

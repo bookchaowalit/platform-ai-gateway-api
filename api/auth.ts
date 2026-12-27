@@ -18,7 +18,7 @@ export type AuthResult = {
   error?: string;
 };
 
-export type ScopedToken = {
+type ScopedToken = {
   subject: string;
   tokenHash: string;
   scopes: string[];
@@ -32,7 +32,7 @@ const TOKEN_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const SUBJECT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const SCOPE_PATTERN = /^[a-z][a-z0-9:_-]{1,63}$/;
 
-export interface ScopedTokenConfig {
+interface ScopedTokenConfig {
   tokens: ScopedToken[];
   error: string | null;
 }
@@ -169,7 +169,7 @@ function authenticateScopedToken(tokens: ScopedToken[], presentedToken: string, 
   };
 }
 
-export interface ScopedTokenAuthenticator {
+interface ScopedTokenAuthenticator {
   configurationError: string | null;
   tokenCount: number;
   authenticate(req: any, requiredScope: string): AuthResult;
