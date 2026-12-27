@@ -1244,10 +1244,18 @@ class GenerateRun {
       if (error instanceof AiGatewayError && error.telemetry && !this.telemetryFailed) this.record(error.telemetry);
       throw error;
     } finally {
-      // Persist spend before making this reservation available to another call.
-      // A failed telemetry write retains the reservation for operator recovery.
-      if (!this.telemetryFailed) this.releaseBudget?.();
+      this.release();
     }
+  }
+
+  /**
+   * Persist spend before making this reservation available to another call.
+   * A failed telemetry write retains the reservation for operator recovery.
+   */
+  private release(): void {
+    if (this.telemetryFailed) return;
+    this.releaseBudget?.();
+    this.releaseBudget = undefined;
   }
 
   private providerFor(fallback: boolean): string {
@@ -1400,6 +1408,7 @@ class GenerateRun {
     };
     this.record(telemetry);
     await this.sharedReservation?.settle(sharedSettlement(billing, costs, fallbackUsed, searches));
+    this.release(); // now, not when this promise resolves: a call waiting on the budget may run next
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,
