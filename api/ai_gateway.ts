@@ -1047,26 +1047,32 @@ async function callProvider(config: GatewayConfig, target: ProviderTarget, reque
   return { kind: 'success', model, payload, content, toolCalls, answer: null };
 }
 
-export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = process.env, options: AiGenerateOptions = {}): Promise<{ response: AiGenerateResponse; telemetry: AiTelemetryEvent }> {
-  const runId = randomUUID();
-  const started = performance.now();
-  let config: GatewayConfig;
+/** Telemetry of a refusal that happens before the request is read: its route and prompt version are not known yet. */
+function notConfiguredTelemetry(runId: string, started: number): AiTelemetryEvent {
+  return telemetryForError(runId, { route: 'unknown', prompt_version: 'unknown', tokenBudget: 0 }, null, null, performance.now() - started, 'error', 'not_configured');
+}
+
+function readConfigForRun(env: NodeJS.ProcessEnv, runId: string, started: number): GatewayConfig {
   try {
-    config = readConfig(env);
+    return readConfig(env);
   } catch (error) {
     const message = error instanceof AiGatewayError ? error.message : 'AI gateway configuration is invalid';
-    throw new AiGatewayError(503, message, telemetryForError(runId, { route: 'unknown', prompt_version: 'unknown', tokenBudget: 0 }, null, null, performance.now() - started, 'error', 'not_configured'));
+    throw new AiGatewayError(503, message, notConfiguredTelemetry(runId, started));
   }
-  const privateRoutes = readPrivateRoutes(env);
-  // SPEC-006 AC-04: the answer route fails closed when it is off or its search price is missing.
-  let answerConfig: AnswerConfig | null = null;
-  if (options.mode === 'answer') {
-    answerConfig = readAnswerConfig(env);
-    if (!answerConfig.enabled || answerConfig.searchUsdPerCall === null) {
-      throw new AiGatewayError(503, 'AI answer search is not configured', telemetryForError(runId, { route: 'unknown', prompt_version: 'unknown', tokenBudget: 0 }, null, null, performance.now() - started, 'error', 'not_configured'));
-    }
+}
+
+/** SPEC-006 AC-04: the answer route fails closed when it is off or its search price is missing. */
+function readAnswerConfigForRun(options: AiGenerateOptions, env: NodeJS.ProcessEnv, runId: string, started: number): AnswerConfig | null {
+  if (options.mode !== 'answer') return null;
+  const answerConfig = readAnswerConfig(env);
+  if (!answerConfig.enabled || answerConfig.searchUsdPerCall === null) {
+    throw new AiGatewayError(503, 'AI answer search is not configured', notConfiguredTelemetry(runId, started));
   }
-  const request = validateRequest(input, config, (route) => privateAllowed(privateRoutes, options.privateRouteSubject, route), answerConfig);
+  return answerConfig;
+}
+
+/** Which model answers (the primary) and which one stands in when it fails (the fallback, or none). */
+function chooseModels(config: GatewayConfig, request: ValidatedRequest, options: AiGenerateOptions, privateRoutes: PrivateRouteConfig) {
   // SPEC-004: a scoped subject may have its own model and prices for this profile, with no fallback.
   const subjectModel = options.modelSubject ? config.subjectModels.get(options.modelSubject)?.[request.profile] : undefined;
   const primaryModel = subjectModel?.model ?? config.models[request.profile];
@@ -1083,6 +1089,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     ? null
     : config.fallbackModels[request.profile];
   const subjectModelMetadata: AiTelemetryEvent['metadata'] = subjectModel ? { subject_model: true } : {};
+  return { subjectModel, primaryModel, fallbackModel, subjectModelMetadata };
+}
+type ModelChoice = ReturnType<typeof chooseModels>;
+
+/** What a call is expected to cost and what it cost: the reservation estimates and the rates of the primary and the fallback. */
+function createCostModel(config: GatewayConfig, request: ValidatedRequest, answerConfig: AnswerConfig | null, subjectModel: ModelChoice['subjectModel']) {
   // Byte count provides a conservative text-token allowance, including Thai;
   // chars / 4 is only a heuristic and must not be used as a cost ceiling.
   // Tools, tool history, the JSON schema and images are billed as input too.
@@ -1111,30 +1123,12 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     return inputRate === null || outputRate === null ? null : (input * inputRate + output * outputRate) / 1000;
   };
   const sharedEstimateFor = (fallback: boolean) => withSearches(sharedCostFor(estimatedInputTokens, request.maxOutputTokens, fallback), reservedSearches, false);
+  return { reservedSearches, searchTokensPerCall, estimatedInputTokens, withSearches, ratesFor, estimateFor, sharedCostFor, sharedEstimateFor };
+}
+type CostModel = ReturnType<typeof createCostModel>;
 
-  const providerFor = (fallback: boolean) => fallback ? config.fallbackTarget.name : config.providerName;
-
-  let durableReservationId: string | undefined;
-  const reserve = async (model: string, fallback: boolean): Promise<(() => void) | undefined> => {
-    try {
-      if (options.durableBudgetGuard) {
-        durableReservationId = options.durableBudgetGuard.reserve(estimateFor(fallback), {
-          requestId: runId, route: request.route, promptVersion: request.prompt_version,
-          provider: providerFor(fallback), model,
-        });
-        return undefined;
-      }
-      return options.budgetGuard ? await options.budgetGuard.reserve(estimateFor(fallback)) : undefined;
-    } catch (error) {
-      if (error instanceof AiBudgetError) {
-        if (options.durableBudgetGuard && error.reason === 'cost_signal_unavailable') throw error;
-        throw new AiGatewayError(429, 'AI monthly budget guard denied the request', telemetryForError(runId, request, providerFor(fallback), model, roundedLatency(started), 'budget_exceeded', error.reason));
-      }
-      throw error;
-    }
-  };
-
-  const primaryTarget: ProviderTarget = {
+function primaryTargetOf(config: GatewayConfig): ProviderTarget {
+  return {
     name: config.providerName,
     baseUrl: config.baseUrl,
     apiKey: config.apiKey,
@@ -1144,83 +1138,225 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
     omitReasoningEffort: false,
     secondProvider: false,
   };
+}
 
-  const failureTelemetry = (id: string, failure: AttemptFailure, fallback: boolean, latencyMs: number, extra: AiTelemetryEvent['metadata'] = {}): AiTelemetryEvent => {
-    const event = telemetryForError(id, request, providerFor(fallback), failure.model, latencyMs, 'error', failure.errorClass);
+/** The tokens a provider reported and what the call is billed: the usage block, the cost and the status of the row. */
+interface Billing {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  usage: AiUsage;
+  usageEstimated: boolean;
+  billedInput: number;
+  billedOutput: number;
+  actualCost: number | null;
+  status: 'budget_exceeded' | 'success';
+}
+
+function billUsage(
+  payload: any, request: ValidatedRequest, options: AiGenerateOptions, config: GatewayConfig, costs: CostModel, fallbackUsed: boolean, searches: number,
+): Billing {
+  const inputTokens = integerOrNull(payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens);
+  const outputTokens = integerOrNull(payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens);
+  const totalTokens = integerOrNull(payload?.usage?.total_tokens) ?? (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null);
+  const usage: AiUsage = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens, source: totalTokens === null ? 'unavailable' : 'provider' };
+  // SPEC-005 AC-10: a second provider that omits usage is charged the reserved worst case under
+  // "bounded", so one unmetered row cannot make the budget guard refuse every later call.
+  // A probe is billed the same way on any provider: one unmetered probe row must never lock the budget.
+  const usageEstimated = (inputTokens === null || outputTokens === null)
+    && fallbackUsed && (options.fallbackProbe || (config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded'));
+  // Keep whatever the provider did report; fill only the missing side, from total_tokens when it is
+  // consistent, else with the reserved worst case for that side.
+  const inputFromTotal = inputTokens === null && totalTokens !== null && outputTokens !== null && totalTokens >= outputTokens;
+  const outputFromTotal = outputTokens === null && totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens;
+  const billedInput = inputTokens ?? (inputFromTotal ? totalTokens! - outputTokens! : costs.estimatedInputTokens);
+  const billedOutput = outputTokens ?? (outputFromTotal ? totalTokens! - inputTokens! : request.maxOutputTokens);
+  const tokenCost = inputTokens !== null && outputTokens !== null
+    ? costFor(inputTokens, outputTokens, ...costs.ratesFor(fallbackUsed))
+    : usageEstimated
+      ? inputTokens === null && outputTokens === null && totalTokens !== null
+        // Only a total: price every token at the higher of the two rates (never under-bill).
+        ? costFor(totalTokens, 0, Math.max(...costs.ratesFor(true).map((rate) => rate ?? 0)), 0)
+        : costFor(billedInput, billedOutput, ...costs.ratesFor(true))
+      : null;
+  const actualCost = costs.withSearches(tokenCost, searches, true);
+  // Search content tokens come on top of the caller's token_budget (SPEC-006 §4).
+  const status = totalTokens !== null && totalTokens > request.tokenBudget + searches * costs.searchTokensPerCall ? 'budget_exceeded' : 'success';
+  return { inputTokens, outputTokens, totalTokens, usage, usageEstimated, billedInput, billedOutput, actualCost, status };
+}
+
+/**
+ * What shared admission settles for a known usage. For an estimated row it settles the same billed amount the
+ * telemetry records (unrounded): reported side + derived or worst-case missing side, which can exceed
+ * the reservation when the reported side alone is larger than the estimate.
+ * Total-only usage is settled with the same higher-rate pricing the telemetry uses.
+ */
+function sharedSettlement(billing: Billing, costs: CostModel, fallbackUsed: boolean, searches: number): number | null {
+  const { inputTokens, outputTokens, totalTokens } = billing;
+  const higherRate = Math.max(...costs.ratesFor(true).map((rate) => rate ?? 0));
+  return costs.withSearches(inputTokens !== null && outputTokens !== null
+    ? costs.sharedCostFor(inputTokens, outputTokens, fallbackUsed)
+    : !billing.usageEstimated ? null
+      : inputTokens === null && outputTokens === null && totalTokens !== null
+        ? (totalTokens * higherRate) / 1000
+        : costs.sharedCostFor(billing.billedInput, billing.billedOutput, true), searches, false);
+}
+
+interface RunContext {
+  runId: string;
+  started: number;
+  config: GatewayConfig;
+  request: ValidatedRequest;
+  options: AiGenerateOptions;
+  answerConfig: AnswerConfig | null;
+  models: ModelChoice;
+  costs: CostModel;
+}
+
+type GenerateResult = { response: AiGenerateResponse; telemetry: AiTelemetryEvent };
+
+/**
+ * One call of generateAi after its request is read and its models chosen: reserve the budget, call the provider (and the
+ * fallback when the primary fails in a way a fallback may fix), record what happened and settle the reservations.
+ */
+class GenerateRun {
+  private readonly c: RunContext;
+  private readonly primaryTarget: ProviderTarget;
+  private durableReservationId: string | undefined;
+  private telemetryFailed = false;
+  private releaseBudget: (() => void) | undefined;
+  private sharedReservation: AiAttemptReservation | undefined;
+
+  constructor(context: RunContext) {
+    this.c = context;
+    this.primaryTarget = primaryTargetOf(context.config);
+  }
+
+  async execute(): Promise<GenerateResult> {
+    const { options, models, runId, started, request } = this.c;
+    if (options.fallbackProbe && !models.fallbackModel) {
+      throw new AiGatewayError(503, 'No fallback model is configured for this profile', telemetryForError(runId, request, null, null, roundedLatency(started), 'error', 'fallback_not_configured'));
+    }
+    this.releaseBudget = options.fallbackProbe ? undefined : await this.reserve(models.primaryModel, false);
+    try {
+      return await this.attempt();
+    } catch (error) {
+      if (error instanceof AiGatewayError && error.telemetry && !this.telemetryFailed) this.record(error.telemetry);
+      throw error;
+    } finally {
+      // Persist spend before making this reservation available to another call.
+      // A failed telemetry write retains the reservation for operator recovery.
+      if (!this.telemetryFailed) this.releaseBudget?.();
+    }
+  }
+
+  private providerFor(fallback: boolean): string {
+    return fallback ? this.c.config.fallbackTarget.name : this.c.config.providerName;
+  }
+
+  private async reserve(model: string, fallback: boolean): Promise<(() => void) | undefined> {
+    const { options, runId, request, started, costs } = this.c;
+    try {
+      if (options.durableBudgetGuard) {
+        this.durableReservationId = options.durableBudgetGuard.reserve(costs.estimateFor(fallback), {
+          requestId: runId, route: request.route, promptVersion: request.prompt_version,
+          provider: this.providerFor(fallback), model,
+        });
+        return undefined;
+      }
+      return options.budgetGuard ? await options.budgetGuard.reserve(costs.estimateFor(fallback)) : undefined;
+    } catch (error) {
+      if (error instanceof AiBudgetError) {
+        if (options.durableBudgetGuard && error.reason === 'cost_signal_unavailable') throw error;
+        throw new AiGatewayError(429, 'AI monthly budget guard denied the request', telemetryForError(runId, request, this.providerFor(fallback), model, roundedLatency(started), 'budget_exceeded', error.reason));
+      }
+      throw error;
+    }
+  }
+
+  private failureTelemetry(id: string, failure: AttemptFailure, fallback: boolean, latencyMs: number, extra: AiTelemetryEvent['metadata'] = {}): AiTelemetryEvent {
+    const { request, config, options, costs, models } = this.c;
+    const event = telemetryForError(id, request, this.providerFor(fallback), failure.model, latencyMs, 'error', failure.errorClass);
     // A probe is always priced (0 when refused before generating, else the reserved estimate), so a
     // failed probe never leaves an unmetered row that could lock a budget refusing unknown costs.
-    if (config.errorCostPolicy === 'bounded' || options.fallbackProbe) event.estimated_cost_usd = failure.httpRejected ? 0 : estimateFor(fallback);
-    event.metadata = { ...event.metadata, profile: request.profile, error_cost_policy: config.errorCostPolicy, ...subjectModelMetadata, ...extra };
+    if (config.errorCostPolicy === 'bounded' || options.fallbackProbe) event.estimated_cost_usd = failure.httpRejected ? 0 : costs.estimateFor(fallback);
+    event.metadata = { ...event.metadata, profile: request.profile, error_cost_policy: config.errorCostPolicy, ...models.subjectModelMetadata, ...extra };
     return event;
-  };
-
-  let telemetryFailed = false;
-  const record = (event: AiTelemetryEvent) => {
-    try {
-      options.recordTelemetry?.(event, durableReservationId);
-      durableReservationId = undefined;
-    }
-    catch (error) { telemetryFailed = true; throw error; }
-  };
-
-  if (options.fallbackProbe && !fallbackModel) {
-    throw new AiGatewayError(503, 'No fallback model is configured for this profile', telemetryForError(runId, request, null, null, roundedLatency(started), 'error', 'fallback_not_configured'));
   }
-  let releaseBudget = options.fallbackProbe ? undefined : await reserve(primaryModel, false);
-  let sharedReservation: AiAttemptReservation | undefined;
-  try {
-    sharedReservation = options.fallbackProbe ? undefined : await options.attemptAdmission?.reserve(sharedEstimateFor(false));
+
+  private record(event: AiTelemetryEvent): void {
+    try {
+      this.c.options.recordTelemetry?.(event, this.durableReservationId);
+      this.durableReservationId = undefined;
+    }
+    catch (error) { this.telemetryFailed = true; throw error; }
+  }
+
+  private async attempt(): Promise<GenerateResult> {
+    const { options, config, request, models, costs, runId, started } = this.c;
+    this.sharedReservation = options.fallbackProbe ? undefined : await options.attemptAdmission?.reserve(costs.sharedEstimateFor(false));
     // A probe never calls the primary: it stands in a retryable failure that nothing was billed for.
     let outcome: Awaited<ReturnType<typeof callProvider>> = options.fallbackProbe
-      ? { kind: 'failure', model: primaryModel, status: 502, message: 'AI provider fallback_probe', errorClass: FALLBACK_PROBE_ERROR_CLASS, httpRejected: true, retryable: true }
-      : await callProvider(config, primaryTarget, request, primaryModel);
+      ? { kind: 'failure', model: models.primaryModel, status: 502, message: 'AI provider fallback_probe', errorClass: FALLBACK_PROBE_ERROR_CLASS, httpRejected: true, retryable: true }
+      : await callProvider(config, this.primaryTarget, request, models.primaryModel);
     let primaryFailure: AttemptFailure | null = null;
     // SPEC-005 AC-03: a rejected primary key (401) may still work on a second provider with its own key.
     // A 403 can be a policy or access refusal of this prompt, so it is not re-sent elsewhere.
     const fallbackWorthTrying = outcome.kind === 'failure'
       && (outcome.retryable || (outcome.httpStatus === 401 && config.fallbackTarget.secondProvider));
-    if (outcome.kind === 'failure' && fallbackWorthTrying && fallbackModel) {
+    if (outcome.kind === 'failure' && fallbackWorthTrying && models.fallbackModel) {
       primaryFailure = outcome;
-      // The failed primary attempt is its own ledger row so its (possibly
-      // billed) cost is persisted before the reservation is released.
-      if (!options.fallbackProbe) record(failureTelemetry(randomUUID(), outcome, false, roundedLatency(started), { attempt: 'primary', parent_run_id: runId }));
-      // SPEC-005 AC-03: a primary key refused with 401 on the way to a second provider generated nothing,
-      // so its shared reservation is freed for the fallback. Every other HTTP error (429 included) keeps
-      // its reservation until reconciliation (shared-admission.md).
-      const keyRefused = outcome.httpStatus === 401 && config.fallbackTarget.secondProvider;
-      await sharedReservation?.settle(keyRefused ? 0 : null);
-      sharedReservation = undefined;
-      releaseBudget?.();
-      releaseBudget = undefined;
-      try {
-        releaseBudget = await reserve(fallbackModel, true);
-      } catch (error) {
-        // A probe had no real primary failure to report: surface the budget refusal itself.
-        if (options.fallbackProbe) throw error;
-        if (error instanceof AiGatewayError && error.telemetry) {
-          throw new AiGatewayError(primaryFailure.status, primaryFailure.message, error.telemetry);
-        }
-        throw error;
-      }
-      sharedReservation = await options.attemptAdmission?.reserve(sharedEstimateFor(true));
-      outcome = await callProvider(config, config.fallbackTarget, request, fallbackModel);
+      outcome = await this.callFallback(outcome, models.fallbackModel);
     }
     const fallbackUsed = primaryFailure !== null;
     const fallbackMetadata: AiTelemetryEvent['metadata'] = fallbackUsed
-      ? { fallback_used: true, primary_model: primaryModel, primary_error_class: primaryFailure!.errorClass }
+      ? { fallback_used: true, primary_model: models.primaryModel, primary_error_class: primaryFailure!.errorClass }
       : { fallback_used: false };
 
     const latencyMs = roundedLatency(started);
     if (outcome.kind === 'failure') {
-      await sharedReservation?.settle(null);
-      throw new AiGatewayError(outcome.status, outcome.message, failureTelemetry(runId, outcome, fallbackUsed, latencyMs, fallbackMetadata));
+      await this.sharedReservation?.settle(null);
+      throw new AiGatewayError(outcome.status, outcome.message, this.failureTelemetry(runId, outcome, fallbackUsed, latencyMs, fallbackMetadata));
     }
+    return this.answer(outcome, fallbackUsed, fallbackMetadata, latencyMs);
+  }
 
+  /** The primary failed: record it, free what it held, reserve the budget again for the fallback model and call it. */
+  private async callFallback(primaryFailure: AttemptFailure, fallbackModel: string): Promise<Awaited<ReturnType<typeof callProvider>>> {
+    const { options, config, request, costs, runId, started } = this.c;
+    // The failed primary attempt is its own ledger row so its (possibly
+    // billed) cost is persisted before the reservation is released.
+    if (!options.fallbackProbe) this.record(this.failureTelemetry(randomUUID(), primaryFailure, false, roundedLatency(started), { attempt: 'primary', parent_run_id: runId }));
+    // SPEC-005 AC-03: a primary key refused with 401 on the way to a second provider generated nothing,
+    // so its shared reservation is freed for the fallback. Every other HTTP error (429 included) keeps
+    // its reservation until reconciliation (shared-admission.md).
+    const keyRefused = primaryFailure.httpStatus === 401 && config.fallbackTarget.secondProvider;
+    await this.sharedReservation?.settle(keyRefused ? 0 : null);
+    this.sharedReservation = undefined;
+    this.releaseBudget?.();
+    this.releaseBudget = undefined;
+    try {
+      this.releaseBudget = await this.reserve(fallbackModel, true);
+    } catch (error) {
+      // A probe had no real primary failure to report: surface the budget refusal itself.
+      if (options.fallbackProbe) throw error;
+      if (error instanceof AiGatewayError && error.telemetry) {
+        throw new AiGatewayError(primaryFailure.status, primaryFailure.message, error.telemetry);
+      }
+      throw error;
+    }
+    this.sharedReservation = await options.attemptAdmission?.reserve(costs.sharedEstimateFor(true));
+    return callProvider(config, config.fallbackTarget, request, fallbackModel);
+  }
+
+  /** The provider answered: bill it, write its telemetry row, settle the shared reservation and build the response. */
+  private async answer(outcome: AttemptSuccess, fallbackUsed: boolean, fallbackMetadata: AiTelemetryEvent['metadata'], latencyMs: number): Promise<GenerateResult> {
+    const { options, config, request, models, costs, runId } = this.c;
     const { payload, content, model, toolCalls, answer } = outcome;
     // SPEC-006 AC-06: settle the searches the provider actually ran, not the reserved maximum.
     const searches = answer?.searches ?? 0;
     const answerMetadata: AiTelemetryEvent['metadata'] = answer
-      ? { endpoint: 'answer', web_search_calls: searches, max_searches: reservedSearches }
+      ? { endpoint: 'answer', web_search_calls: searches, max_searches: costs.reservedSearches }
       : {};
     const shapeMetadata: AiTelemetryEvent['metadata'] = request.tools || request.imageCount > 0
       ? {
@@ -1231,37 +1367,13 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         image_count: request.imageCount,
       }
       : {};
-    const inputTokens = integerOrNull(payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens);
-    const outputTokens = integerOrNull(payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens);
-    const totalTokens = integerOrNull(payload?.usage?.total_tokens) ?? (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null);
-    const usage: AiUsage = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens, source: totalTokens === null ? 'unavailable' : 'provider' };
-    // SPEC-005 AC-10: a second provider that omits usage is charged the reserved worst case under
-    // "bounded", so one unmetered row cannot make the budget guard refuse every later call.
-    // A probe is billed the same way on any provider: one unmetered probe row must never lock the budget.
-    const usageEstimated = (inputTokens === null || outputTokens === null)
-      && fallbackUsed && (options.fallbackProbe || (config.fallbackTarget.secondProvider && config.errorCostPolicy === 'bounded'));
-    // Keep whatever the provider did report; fill only the missing side, from total_tokens when it is
-    // consistent, else with the reserved worst case for that side.
-    const inputFromTotal = inputTokens === null && totalTokens !== null && outputTokens !== null && totalTokens >= outputTokens;
-    const outputFromTotal = outputTokens === null && totalTokens !== null && inputTokens !== null && totalTokens >= inputTokens;
-    const billedInput = inputTokens ?? (inputFromTotal ? totalTokens! - outputTokens! : estimatedInputTokens);
-    const billedOutput = outputTokens ?? (outputFromTotal ? totalTokens! - inputTokens! : request.maxOutputTokens);
-    const tokenCost = inputTokens !== null && outputTokens !== null
-      ? costFor(inputTokens, outputTokens, ...ratesFor(fallbackUsed))
-      : usageEstimated
-        ? inputTokens === null && outputTokens === null && totalTokens !== null
-          // Only a total: price every token at the higher of the two rates (never under-bill).
-          ? costFor(totalTokens, 0, Math.max(...ratesFor(true).map((rate) => rate ?? 0)), 0)
-          : costFor(billedInput, billedOutput, ...ratesFor(true))
-        : null;
-    const actualCost = withSearches(tokenCost, searches, true);
-    // Search content tokens come on top of the caller's token_budget (SPEC-006 §4).
-    const status = totalTokens !== null && totalTokens > request.tokenBudget + searches * searchTokensPerCall ? 'budget_exceeded' : 'success';
+    const billing = billUsage(payload, request, options, config, costs, fallbackUsed, searches);
+    const { inputTokens, outputTokens, totalTokens, usage, usageEstimated, actualCost, status } = billing;
     const telemetry: AiTelemetryEvent = {
       run_id: runId,
       route: request.route,
       prompt_version: request.prompt_version,
-      provider: providerFor(fallbackUsed),
+      provider: this.providerFor(fallbackUsed),
       model,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
@@ -1281,23 +1393,13 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         ...(request.responseFormat ? { response_format: request.responseFormat } : {}),
         ...shapeMetadata,
         ...fallbackMetadata,
-        ...subjectModelMetadata,
+        ...models.subjectModelMetadata,
         ...answerMetadata,
         ...(usageEstimated ? { cost_source: 'reserved_estimate' } : {}),
       },
     };
-    record(telemetry);
-    // Shared admission settles known usage. For an estimated row it settles the same billed amount the
-    // telemetry records (unrounded): reported side + derived or worst-case missing side, which can exceed
-    // the reservation when the reported side alone is larger than the estimate.
-    // Total-only usage is settled with the same higher-rate pricing the telemetry uses.
-    const higherRate = Math.max(...ratesFor(true).map((rate) => rate ?? 0));
-    await sharedReservation?.settle(withSearches(inputTokens !== null && outputTokens !== null
-      ? sharedCostFor(inputTokens, outputTokens, fallbackUsed)
-      : !usageEstimated ? null
-        : inputTokens === null && outputTokens === null && totalTokens !== null
-          ? (totalTokens * higherRate) / 1000
-          : sharedCostFor(billedInput, billedOutput, true), searches, false));
+    this.record(telemetry);
+    await this.sharedReservation?.settle(sharedSettlement(billing, costs, fallbackUsed, searches));
     return {
       response: {
         contract: AI_GATEWAY_CONTRACT,
@@ -1305,7 +1407,7 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
         status,
         route: request.route,
         prompt_version: request.prompt_version,
-        provider: providerFor(fallbackUsed),
+        provider: this.providerFor(fallbackUsed),
         model,
         fallback_used: fallbackUsed,
         content,
@@ -1322,12 +1424,17 @@ export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = proces
       },
       telemetry,
     };
-  } catch (error) {
-    if (error instanceof AiGatewayError && error.telemetry && !telemetryFailed) record(error.telemetry);
-    throw error;
-  } finally {
-    // Persist spend before making this reservation available to another call.
-    // A failed telemetry write retains the reservation for operator recovery.
-    if (!telemetryFailed) releaseBudget?.();
   }
+}
+
+export async function generateAi(input: unknown, env: NodeJS.ProcessEnv = process.env, options: AiGenerateOptions = {}): Promise<{ response: AiGenerateResponse; telemetry: AiTelemetryEvent }> {
+  const runId = randomUUID();
+  const started = performance.now();
+  const config = readConfigForRun(env, runId, started);
+  const privateRoutes = readPrivateRoutes(env);
+  const answerConfig = readAnswerConfigForRun(options, env, runId, started);
+  const request = validateRequest(input, config, (route) => privateAllowed(privateRoutes, options.privateRouteSubject, route), answerConfig);
+  const models = chooseModels(config, request, options, privateRoutes);
+  const costs = createCostModel(config, request, answerConfig, models.subjectModel);
+  return new GenerateRun({ runId, started, config, request, options, answerConfig, models, costs }).execute();
 }
