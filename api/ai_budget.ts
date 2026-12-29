@@ -16,7 +16,7 @@ import { withImmediateTransaction } from './sqlite_transaction.js';
  * telemetry, and GPU session reservations before the provider call.
  */
 
-export interface AiBudgetStatus {
+interface AiBudgetStatus {
   contract: 'solo-empire.llm-lab-budget.v1';
   configured: boolean;
   period: string;
@@ -71,7 +71,7 @@ const subjectReservationState = new WeakMap<object, Map<string, number>>();
 const SUBJECT_BUDGET_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$/;
 
 /** The authenticated caller a subject budget applies to; workspace JWT callers carry a workspace. */
-export interface AiBudgetCaller {
+interface AiBudgetCaller {
   subject: string;
   workspace?: string;
 }
@@ -134,7 +134,7 @@ function config(env: NodeJS.ProcessEnv): {
 /** SPEC-003 §4.7 rule 1: media reservations are rows of non-terminal attempts, so they survive restarts. */
 const MEDIA_OPEN_STATUSES = "('queued', 'leased', 'submit_started', 'submitted')";
 
-export function openMediaReservedUsd(db: SqliteDatabase, key?: string): number {
+function openMediaReservedUsd(db: SqliteDatabase, key?: string): number {
   try {
     const row = key === undefined
       ? db.prepare(`SELECT COALESCE(SUM(reserved_usd), 0) AS reserved FROM media_attempts WHERE status IN ${MEDIA_OPEN_STATUSES}`).get()

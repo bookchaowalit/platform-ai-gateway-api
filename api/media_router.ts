@@ -14,13 +14,13 @@
 
 import registryJson from '../platform/media-transcription-routing.json' with { type: 'json' };
 
-export const MEDIA_ROUTE_CONTRACT = 'solo-empire.media-route-decision.v1' as const;
+const MEDIA_ROUTE_CONTRACT = 'solo-empire.media-route-decision.v1' as const;
 
 export type ContentKind = 'meeting' | 'video_edit' | 'video_content';
 export type MediaLanguage = 'th' | 'en' | 'mixed';
-export type PrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
+type PrivacyClass = 'public' | 'internal' | 'private' | 'restricted';
 
-export interface OwnEval {
+interface OwnEval {
   evaluated_at: string;
   sample_count: number;
   /** Error rate per language in percent; lower is better. */
@@ -29,7 +29,7 @@ export interface OwnEval {
   metric?: Partial<Record<MediaLanguage, 'cer' | 'wer'>>;
 }
 
-export interface ProviderPricing {
+interface ProviderPricing {
   usd_per_hour: number | null;
   free_hours_per_month: number | null;
   source: string | null;
@@ -62,7 +62,7 @@ export interface MediaRoutingRegistry {
   providers: Record<string, ProviderEntry>;
 }
 
-export interface MediaRouteInput {
+interface MediaRouteInput {
   file_name: string;
   folder_path?: string;
   mime_type?: string;
@@ -71,13 +71,13 @@ export interface MediaRouteInput {
   hints?: { content_kind?: ContentKind; language?: MediaLanguage };
 }
 
-export interface Signal<T> {
+interface Signal<T> {
   value: T;
   confidence: number;
   reasons: string[];
 }
 
-export interface MediaRouteDecision {
+interface MediaRouteDecision {
   contract: typeof MEDIA_ROUTE_CONTRACT;
   status: 'routed' | 'blocked';
   registry_updated_at: string;
@@ -182,7 +182,7 @@ function fileTags(fileName: string): Set<string> {
   return new Set([...fileName.matchAll(TAG)].map(match => match[1].toLowerCase()));
 }
 
-export function classifyContentKind(input: MediaRouteInput): Signal<ContentKind> {
+function classifyContentKind(input: MediaRouteInput): Signal<ContentKind> {
   if (input.hints?.content_kind) return { value: input.hints.content_kind, confidence: 1, reasons: ['caller hint'] };
   const tags = fileTags(input.file_name);
   if (tags.has('meeting')) return { value: 'meeting', confidence: 1, reasons: ['file tag [meeting]'] };
@@ -203,7 +203,7 @@ export function classifyContentKind(input: MediaRouteInput): Signal<ContentKind>
   return { value: 'video_content', confidence: 0.3, reasons: ['no signal; defaulted to video_content'] };
 }
 
-export function detectLanguage(input: MediaRouteInput): Signal<MediaLanguage | 'unknown'> {
+function detectLanguage(input: MediaRouteInput): Signal<MediaLanguage | 'unknown'> {
   if (input.hints?.language) return { value: input.hints.language, confidence: 1, reasons: ['caller hint'] };
   const tags = fileTags(input.file_name);
   for (const language of LANGUAGES) {
@@ -224,7 +224,7 @@ function evaluationAgeDays(evaluatedAt: string, now: Date): number | null {
   return Number.isFinite(time) ? Math.floor((now.getTime() - time) / 86_400_000) : null;
 }
 
-export interface MediaRouteOptions {
+interface MediaRouteOptions {
   registry?: MediaRoutingRegistry;
   /** Environment used only to test credential variable presence. */
   env?: NodeJS.ProcessEnv;

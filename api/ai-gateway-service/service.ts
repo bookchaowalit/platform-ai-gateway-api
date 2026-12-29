@@ -42,12 +42,12 @@ import { createSharedAdmission, SharedAdmissionError } from '../ai_shared_admiss
 import { createMediaHttp } from '../media/http.js';
 import type { MediaGenerationRegistry } from '../media/registry.js';
 
-export const AI_GATEWAY_SERVICE_CONTRACT = 'solo-empire.ai-gateway-service.v1' as const;
+const AI_GATEWAY_SERVICE_CONTRACT = 'solo-empire.ai-gateway-service.v1' as const;
 export const AI_GATEWAY_SERVICE_VERSION = '0.1.0';
 
 // Defaults for a chat widget behind an app that already enforces per-user
 // quotas. All are overridable by environment variables of the same name.
-export const SERVICE_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+const SERVICE_ENV_DEFAULTS: Readonly<Record<string, string>> = {
   AI_GATEWAY_MAX_REQUESTS_PER_MINUTE: '120',
   AI_GATEWAY_MAX_CONCURRENT_REQUESTS: '8',
   AI_GATEWAY_TIMEOUT_MS: '30000',
@@ -82,7 +82,7 @@ function fallbackProbeRequest(env: NodeJS.ProcessEnv): Record<string, unknown> {
 
 export type ServiceLogLine = Record<string, string | number | boolean | null>;
 
-export interface AiGatewayServiceOptions {
+interface AiGatewayServiceOptions {
   env: NodeJS.ProcessEnv;
   store: TelemetryStore;
   log?: (line: ServiceLogLine) => void;
@@ -94,7 +94,7 @@ export interface AiGatewayServiceOptions {
   mediaHousekeepingMs?: number;
 }
 
-export interface AiGatewayService {
+interface AiGatewayService {
   server: Server;
   env: NodeJS.ProcessEnv;
   rateLimiter: AiRateLimiter;
@@ -116,7 +116,7 @@ function boundedInt(raw: string | undefined, fallback: number, min: number, max:
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
 
-export function serviceEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function serviceEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...source };
   for (const [name, value] of Object.entries(SERVICE_ENV_DEFAULTS)) {
     if (!env[name] || env[name]!.trim() === '') env[name] = value;

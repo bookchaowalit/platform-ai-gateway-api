@@ -13,9 +13,9 @@
  * The process-wide AI_GATEWAY_MAX_CONCURRENT_REQUESTS cap always applies.
  */
 
-export const AI_RATE_LIMIT_CONTRACT = 'solo-empire.ai-rate-limit.v1' as const;
+const AI_RATE_LIMIT_CONTRACT = 'solo-empire.ai-rate-limit.v1' as const;
 
-export type AiRateLimitReason = 'allowed' | 'rate_limited' | 'concurrency_limited' | 'configuration_error';
+type AiRateLimitReason = 'allowed' | 'rate_limited' | 'concurrency_limited' | 'configuration_error';
 
 export interface AiRateLimitDecision {
   allowed: boolean;

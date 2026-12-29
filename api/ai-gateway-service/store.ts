@@ -15,7 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { AiTelemetryEvent } from '../ai_gateway.js';
 import { withImmediateTransaction } from '../sqlite_transaction.js';
 
-export const TELEMETRY_MIGRATION_FILE = '025_ai_run_telemetry.sql';
+const TELEMETRY_MIGRATION_FILE = '025_ai_run_telemetry.sql';
 /** Run in this order on every start; each file is idempotent (CREATE ... IF NOT EXISTS, no ALTER). SPEC-003 §4.4. */
 export const MIGRATION_FILES = [
   TELEMETRY_MIGRATION_FILE, '026_media_generation.sql', '027_media_fallback.sql', '028_ai_text_reservations.sql',
@@ -195,7 +195,7 @@ export function openTelemetryStore(path: string, migrationSql: string, options: 
   };
 }
 
-export interface FallbackActivity {
+interface FallbackActivity {
   /** Runs that went to the fallback model (answered or failed) in the last hour / 24 hours. */
   last_1h: number;
   last_24h: number;

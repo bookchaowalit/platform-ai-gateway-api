@@ -23,7 +23,7 @@ function bounded(raw: string | undefined, fallback: number, maximum: number): nu
   if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new SharedAdmissionError(503, 'shared_configuration_invalid');
   return value;
 }
-export function usdMicroUnits(usd: number | null): number {
+function usdMicroUnits(usd: number | null): number {
   if (usd === null || !Number.isFinite(usd) || usd < 0) throw new SharedAdmissionError(503, 'shared_cost_unavailable');
   const units = Math.ceil(usd * 1_000_000);
   if (!Number.isSafeInteger(units)) throw new SharedAdmissionError(503, 'shared_cost_unavailable');

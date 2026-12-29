@@ -13,19 +13,19 @@
 import { PROFILE_DEFAULT_OUTPUT } from './ai_gateway.js';
 import registryJson from '../platform/ai-capability-registry.json' with { type: 'json' };
 
-export const AI_CAPABILITIES_CONTRACT = 'solo-empire.ai-capabilities.v1' as const;
-export const AI_CAPABILITY_REGISTRY_SCHEMA = 'solo-empire.ai-capability-registry.v1' as const;
+const AI_CAPABILITIES_CONTRACT = 'solo-empire.ai-capabilities.v1' as const;
+const AI_CAPABILITY_REGISTRY_SCHEMA = 'solo-empire.ai-capability-registry.v1' as const;
 
-export const CAPABILITY_POLICIES = ['local_only', 'economy', 'balanced', 'premium', 'custom'] as const;
-export type CapabilityPolicy = (typeof CAPABILITY_POLICIES)[number];
-export type CapabilityExecutor = 'gateway' | 'local' | 'external';
-export type CapabilityState =
+const CAPABILITY_POLICIES = ['local_only', 'economy', 'balanced', 'premium', 'custom'] as const;
+type CapabilityPolicy = (typeof CAPABILITY_POLICIES)[number];
+type CapabilityExecutor = 'gateway' | 'local' | 'external';
+type CapabilityState =
   | 'ready' // the gateway can run it now for a caller with the scope
   | 'caller_reported' // runs on the caller's machine: only the caller knows whether it is installed
   | 'disabled' // known, switched off here
   | 'not_configured' // the gateway route exists, its settings do not
   | 'metadata_only'; // listed, never planned
-export type CapabilitySkip =
+type CapabilitySkip =
   | 'policy' | 'metadata_only' | 'not_installed' | 'disabled' | 'not_configured' | 'scope'
   | 'privacy' | 'commercial_use' | 'units' | 'no_price' | 'over_max_usd' | 'budget' | 'not_requested';
 
@@ -71,7 +71,7 @@ interface RegistryTask {
   options: Record<string, RegistryOption>;
 }
 
-export interface CapabilityRegistry {
+interface CapabilityRegistry {
   schema_version: string;
   updated_at: string;
   /** Gateway text models known to take images; any other is not offered for vision. */
@@ -83,7 +83,7 @@ export interface CapabilityRegistry {
 
 export const DEFAULT_CAPABILITY_REGISTRY = registryJson as unknown as CapabilityRegistry;
 
-export interface CapabilityOption {
+interface CapabilityOption {
   id: string;
   executor: CapabilityExecutor;
   provider: string;
@@ -314,7 +314,7 @@ export function capabilitySnapshot(facts: GatewayFacts, registry: CapabilityRegi
   return { contract: AI_CAPABILITIES_CONTRACT, registry_updated_at: registry.updated_at, policies: CAPABILITY_POLICIES, tasks };
 }
 
-export interface CapabilityPlanInput {
+interface CapabilityPlanInput {
   task: string;
   policy: CapabilityPolicy;
   option?: string;

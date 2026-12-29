@@ -42,7 +42,7 @@ export interface WorkerEnv {
   AI?: AiBindingLike;
 }
 
-export interface MessageLike<T> {
+interface MessageLike<T> {
   id: string;
   body: T;
   attempts: number;
@@ -50,7 +50,7 @@ export interface MessageLike<T> {
   retry(options?: { delaySeconds?: number }): void;
 }
 
-export interface MessageBatchLike<T> {
+interface MessageBatchLike<T> {
   messages: Array<MessageLike<T>>;
 }
 
@@ -59,7 +59,7 @@ export interface MessageBatchLike<T> {
  * `single` request to the next model. provider_rejected (auth, permission, not found and other final
  * 4xx) and the rest are final.
  */
-export type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response' | 'timeout';
+type AdapterErrorCode = 'content_policy' | 'provider_error' | 'provider_rejected' | 'invalid_input' | 'invalid_response' | 'timeout';
 
 /**
  * Codes a gateway older than the fallback release does not know, with a legacy code it does. Deploy
@@ -100,7 +100,7 @@ export interface MediaAdapter {
   submit(job: AdapterJob): Promise<{ kind: 'sync'; outputs: AdapterOutput[] }>;
 }
 
-export interface QueueDeps {
+interface QueueDeps {
   fetch?: typeof fetch;
   adapters?: Record<string, MediaAdapter>;
 }

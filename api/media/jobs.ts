@@ -159,7 +159,6 @@ const ALLOWED_FIELDS = new Set([
   'kind', 'mode', 'blind', 'profile', 'models', 'n_models', 'prompt', 'negative_prompt', 'aspect', 'resolution', 'n',
   'seconds', 'audio', 'format', 'references', 'params', 'route', 'privacy_class', 'purpose', 'dry_run', 'expected_reserved_usd',
 ]);
-const FORMATS = new Set(['png', 'jpeg', 'webp']);
 const ROUTE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const LEASE_MS = 120_000;
@@ -247,6 +246,127 @@ export function readMediaSubjectModels(env: NodeJS.ProcessEnv): Record<string, s
   }
 }
 
+// ---------------------------------------------------------------- request validation (AC-03)
+// One small check per concern, run in the order the API has always reported errors in: the first check that refuses wins.
+
+const badRequest = (detail: string): MediaResult => problem(400, 'invalid_request', { detail });
+
+/** A check gives back the answer that refuses the request, or the fields it has checked, with their types. */
+type Checked<T> = { refused: MediaResult; value?: undefined } | { refused?: undefined; value: T };
+type RawBody = Record<string, unknown>;
+type ModelCapabilities = MediaGenerationRegistry['models'][string]['capabilities'];
+
+const refused = (detail: string): { refused: MediaResult } => ({ refused: badRequest(detail) });
+
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 1;
+
+/** How much of its kind a request asks for: `n` pictures, or `seconds` of video. */
+interface Quantity {
+  n?: number;
+  seconds?: number;
+}
+
+/** What differs between the job kinds: how their quantity is checked and what a model must offer to cover it. */
+interface KindRules {
+  /** The quantity this kind asks for, or the refusal when it is not usable. */
+  quantity(n: unknown, seconds: unknown): Checked<Quantity>;
+  /** Whether a model's capabilities cover the quantity (aspect and resolution are checked for every kind). */
+  covers(caps: ModelCapabilities, quantity: Quantity, format: MediaOutputFormat): boolean;
+}
+
+const KIND_RULES: Record<MediaKind, KindRules> = {
+  image: {
+    quantity: (n) => (isCount(n) ? { value: { n } } : refused('n must be a positive integer')),
+    covers: (caps, { n }, format) => n !== undefined && n <= (caps.max_n ?? 1) && (caps.formats ?? MEDIA_OUTPUT_FORMATS).includes(format),
+  },
+  video: {
+    quantity: (_n, seconds) => (isCount(seconds) ? { value: { seconds } } : refused('seconds must be a positive integer')),
+    covers: (caps, { seconds }) => seconds !== undefined && (caps.seconds ?? []).includes(seconds),
+  },
+};
+
+/** The envelope: known fields only, a job kind and mode this gateway serves, and no feature that is not built yet. */
+function checkEnvelope(raw: RawBody): Checked<{ kind: MediaKind }> {
+  for (const key of Object.keys(raw)) if (!ALLOWED_FIELDS.has(key)) return refused(`unknown field ${key}`);
+  const { kind, mode = 'single' } = raw;
+  if (kind !== 'image' && kind !== 'video') return refused('kind must be image or video');
+  if (mode !== 'single' && mode !== 'compare') return refused('mode must be single or compare');
+  if (mode === 'compare' || raw.blind !== undefined || raw.n_models !== undefined) return refused('compare mode is not available yet');
+  if (raw.references !== undefined) return refused('references are not available yet');
+  if (raw.audio !== undefined && typeof raw.audio !== 'boolean') return refused('audio must be a boolean');
+  return { value: { kind } };
+}
+
+/** Exactly one of a profile or a list of models, and each must be known (and enabled). */
+function checkModelChoice(raw: RawBody, registry: MediaGenerationRegistry): Checked<{ profile?: string; models?: string[] }> {
+  const { profile, models } = raw;
+  if ((profile === undefined) === (models === undefined)) return refused('give exactly one of profile or models');
+  if (profile !== undefined && (typeof profile !== 'string' || !registry.profiles[profile])) return refused('profile is unknown');
+  if (models === undefined) return { value: { profile } };
+  if (!Array.isArray(models) || models.length < 1 || models.length > 4 || new Set(models).size !== models.length) return refused('models must list 1 to 4 distinct ids');
+  const ids = models.filter((id): id is string => typeof id === 'string' && Boolean(registry.models[id]?.enabled));
+  if (ids.length !== models.length) return refused('models names an unknown or disabled model');
+  return { value: { profile, models: ids } };
+}
+
+function checkPrompts(raw: RawBody, maxPrompt: number): Checked<{ prompt: string; negative_prompt?: string }> {
+  const { prompt, negative_prompt } = raw;
+  if (typeof prompt !== 'string' || prompt.trim() === '' || prompt.length > maxPrompt) return refused(`prompt must be 1 to ${maxPrompt} characters`);
+  if (negative_prompt !== undefined && (typeof negative_prompt !== 'string' || negative_prompt.length > maxPrompt)) return refused('negative_prompt is too long');
+  return { value: { prompt, negative_prompt } };
+}
+
+/** Who and what the request is for: its privacy class (private data is refused), route and purpose. */
+function checkPurpose(raw: RawBody): Checked<{ privacy_class: MediaPrivacyClass; route: string }> {
+  const { privacy_class, route, purpose } = raw;
+  if (privacy_class !== 'public' && privacy_class !== 'internal' && privacy_class !== 'private' && privacy_class !== 'restricted') return refused('privacy_class is invalid');
+  if (privacy_class === 'private' || privacy_class === 'restricted') return { refused: problem(403, 'privacy_class_refused') };
+  if (typeof route !== 'string' || !ROUTE.test(route)) return refused('route is invalid');
+  if (purpose !== undefined && (typeof purpose !== 'string' || purpose.length > 200)) return refused('purpose is too long');
+  return { value: { privacy_class, route } };
+}
+
+type Options = Pick<ValidRequest, 'params' | 'dry_run' | 'expected_reserved_usd'> & { format: MediaOutputFormat };
+
+function checkOptions(raw: RawBody): Checked<Options> {
+  const { format = 'png', params, dry_run, expected_reserved_usd: expected } = raw;
+  const output = MEDIA_OUTPUT_FORMATS.find((known) => known === format);
+  if (output === undefined) return refused('format must be png, jpeg or webp');
+  if (params !== undefined && !isObject(params)) return refused('params must be an object');
+  if (dry_run !== undefined && typeof dry_run !== 'boolean') return refused('dry_run must be a boolean');
+  if (expected !== undefined && (typeof expected !== 'number' || !Number.isFinite(expected) || expected < 0)) return refused('expected_reserved_usd must be a number');
+  return { value: { format: output, params: params ?? {}, dry_run: dry_run === true, expected_reserved_usd: expected } };
+}
+
+/** Whether one model of the registry can serve the request, ignoring availability (unsupported parameters are a 400, not a 422). */
+function modelCovers(registry: MediaGenerationRegistry, id: string, kind: MediaKind, aspect: string, resolution: string, quantity: Quantity, format: MediaOutputFormat): boolean {
+  const model = registry.models[id];
+  const caps = model?.capabilities;
+  if (!caps || model.kind !== kind) return false;
+  if (!caps.aspects.includes(aspect) || !caps.resolutions.includes(resolution)) return false;
+  return KIND_RULES[kind].covers(caps, quantity, format);
+}
+
+type Choice = { kind: MediaKind; profile?: string; models?: string[]; format: MediaOutputFormat };
+
+/** The aspect, resolution and quantity the request ends up with (its own, else the profile's defaults), and whether any candidate model supports them. */
+function resolveParameters(raw: RawBody, registry: MediaGenerationRegistry, choice: Choice): Checked<Quantity & { aspect: string; resolution: string }> {
+  const { kind, profile, models, format } = choice;
+  const profileEntry = profile === undefined ? undefined : registry.profiles[profile];
+  if (profileEntry && profileEntry.kind !== kind) return refused('profile kind does not match');
+  const aspect = raw.aspect ?? profileEntry?.defaults.aspect;
+  if (typeof aspect !== 'string') return refused('aspect is required');
+  const resolution = raw.resolution ?? profileEntry?.defaults.resolution ?? 'standard';
+  if (typeof resolution !== 'string') return refused('resolution is invalid');
+  const quantity = KIND_RULES[kind].quantity(raw.n ?? 1, raw.seconds ?? profileEntry?.defaults.seconds);
+  if (quantity.refused) return quantity;
+  const candidateIds = models ?? profileEntry?.models ?? [];
+  if (!candidateIds.some((id) => modelCovers(registry, id, kind, aspect, resolution, quantity.value, format))) {
+    return refused('no candidate model supports these parameters');
+  }
+  return { value: { ...quantity.value, aspect, resolution } };
+}
+
 export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
   const { db, registry, env } = deps;
   const registryProblems = validateMediaGenerationRegistry(registry).problems;
@@ -289,65 +409,26 @@ export function createMediaJobs(deps: MediaJobsDeps): MediaJobs {
   // ---------------------------------------------------------------- validation (AC-03)
 
   function validate(raw: unknown): { ok: true; request: ValidRequest } | { ok: false; result: MediaResult } {
-    const bad = (detail: string) => ({ ok: false as const, result: problem(400, 'invalid_request', { detail }) });
-    if (!isObject(raw)) return bad('body must be a JSON object');
-    for (const key of Object.keys(raw)) if (!ALLOWED_FIELDS.has(key)) return bad(`unknown field ${key}`);
-    const { kind, mode = 'single', profile, models, prompt, negative_prompt, aspect, resolution, n, seconds, format = 'png', params, route, privacy_class, purpose } = raw;
-    if (kind !== 'image' && kind !== 'video') return bad('kind must be image or video');
-    if (mode !== 'single' && mode !== 'compare') return bad('mode must be single or compare');
-    if (mode === 'compare' || raw.blind !== undefined || raw.n_models !== undefined) return bad('compare mode is not available yet');
-    if (raw.references !== undefined) return bad('references are not available yet');
-    if (raw.audio !== undefined && typeof raw.audio !== 'boolean') return bad('audio must be a boolean');
-    if ((profile === undefined) === (models === undefined)) return bad('give exactly one of profile or models');
-    if (profile !== undefined && (typeof profile !== 'string' || !registry.profiles[profile])) return bad('profile is unknown');
-    if (models !== undefined) {
-      if (!Array.isArray(models) || models.length < 1 || models.length > 4 || new Set(models).size !== models.length) return bad('models must list 1 to 4 distinct ids');
-      for (const id of models) {
-        if (typeof id !== 'string' || !registry.models[id] || !registry.models[id].enabled) return bad('models names an unknown or disabled model');
-      }
-    }
-    if (typeof prompt !== 'string' || prompt.trim() === '' || prompt.length > maxPrompt) return bad(`prompt must be 1 to ${maxPrompt} characters`);
-    if (negative_prompt !== undefined && (typeof negative_prompt !== 'string' || negative_prompt.length > maxPrompt)) return bad('negative_prompt is too long');
-    if (privacy_class !== 'public' && privacy_class !== 'internal' && privacy_class !== 'private' && privacy_class !== 'restricted') return bad('privacy_class is invalid');
-    if (privacy_class === 'private' || privacy_class === 'restricted') return { ok: false, result: problem(403, 'privacy_class_refused') };
-    if (typeof route !== 'string' || !ROUTE.test(route)) return bad('route is invalid');
-    if (purpose !== undefined && (typeof purpose !== 'string' || purpose.length > 200)) return bad('purpose is too long');
-    if (typeof format !== 'string' || !FORMATS.has(format)) return bad('format must be png, jpeg or webp');
-    if (params !== undefined && !isObject(params)) return bad('params must be an object');
-    if (raw.dry_run !== undefined && typeof raw.dry_run !== 'boolean') return bad('dry_run must be a boolean');
-    const expected = raw.expected_reserved_usd;
-    if (expected !== undefined && (typeof expected !== 'number' || !Number.isFinite(expected) || expected < 0)) return bad('expected_reserved_usd must be a number');
-    const profileEntry = typeof profile === 'string' ? registry.profiles[profile] : undefined;
-    if (profileEntry && profileEntry.kind !== kind) return bad('profile kind does not match');
-    const finalAspect = aspect ?? profileEntry?.defaults.aspect;
-    if (typeof finalAspect !== 'string') return bad('aspect is required');
-    const finalResolution = resolution ?? profileEntry?.defaults.resolution ?? 'standard';
-    if (typeof finalResolution !== 'string') return bad('resolution is invalid');
-    const finalN = n ?? 1;
-    if (kind === 'image' && (!Number.isInteger(finalN) || (finalN as number) < 1)) return bad('n must be a positive integer');
-    const finalSeconds = seconds ?? profileEntry?.defaults.seconds;
-    if (kind === 'video' && (!Number.isInteger(finalSeconds) || (finalSeconds as number) < 1)) return bad('seconds must be a positive integer');
-    // Capability against any candidate, ignoring availability: unsupported parameters are a 400, not a 422.
-    const candidateIds = (models as string[] | undefined) ?? profileEntry?.models ?? [];
-    const supported = candidateIds.some((id) => {
-      const caps = registry.models[id]?.capabilities;
-      if (!caps || registry.models[id].kind !== kind) return false;
-      if (!caps.aspects.includes(finalAspect) || !caps.resolutions.includes(finalResolution)) return false;
-      if (kind === 'image' && (finalN as number) > (caps.max_n ?? 1)) return false;
-      if (kind === 'image' && !(caps.formats ?? MEDIA_OUTPUT_FORMATS).includes(format as MediaOutputFormat)) return false;
-      if (kind === 'video' && !(caps.seconds ?? []).includes(finalSeconds as number)) return false;
-      return true;
-    });
-    if (!supported) return bad('no candidate model supports these parameters');
+    const refuse = (result: MediaResult) => ({ ok: false as const, result });
+    if (!isObject(raw)) return refuse(badRequest('body must be a JSON object'));
+    const envelope = checkEnvelope(raw);
+    if (envelope.refused) return refuse(envelope.refused);
+    const choice = checkModelChoice(raw, registry);
+    if (choice.refused) return refuse(choice.refused);
+    const prompts = checkPrompts(raw, maxPrompt);
+    if (prompts.refused) return refuse(prompts.refused);
+    const purpose = checkPurpose(raw);
+    if (purpose.refused) return refuse(purpose.refused);
+    const options = checkOptions(raw);
+    if (options.refused) return refuse(options.refused);
+    const resolved = resolveParameters(raw, registry, { ...envelope.value, ...choice.value, format: options.value.format });
+    if (resolved.refused) return refuse(resolved.refused);
+    const { aspect, resolution, n, seconds } = resolved.value;
     return {
       ok: true,
       request: {
-        kind, mode: 'single', profile: profile as string | undefined, models: models as string[] | undefined,
-        aspect: finalAspect, resolution: finalResolution, n: kind === 'image' ? finalN as number : undefined,
-        seconds: kind === 'video' ? finalSeconds as number : undefined, privacy_class: privacy_class as MediaPrivacyClass,
-        prompt, negative_prompt: negative_prompt as string | undefined, format: format as ValidRequest['format'],
-        params: (params as Record<string, unknown>) ?? {}, route, dry_run: raw.dry_run === true,
-        expected_reserved_usd: expected as number | undefined,
+        ...envelope.value, mode: 'single', profile: choice.value.profile, models: choice.value.models,
+        aspect, resolution, n, seconds, ...prompts.value, ...purpose.value, ...options.value,
       },
     };
   }

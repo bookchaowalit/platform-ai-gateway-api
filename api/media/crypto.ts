@@ -31,7 +31,7 @@ export interface PayloadKeys {
   keys: PayloadKeyRing;
 }
 
-export type ParsedPayloadKeys = { ok: true; keys: PayloadKeys } | { ok: false; problem: string };
+type ParsedPayloadKeys = { ok: true; keys: PayloadKeys } | { ok: false; problem: string };
 
 const KEY_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
@@ -108,7 +108,7 @@ class LazyKeyRing implements PayloadKeyRing {
   }
 }
 
-export interface SealedPayload {
+interface SealedPayload {
   ciphertext: Uint8Array;
   /** base64url of the 12-byte nonce; unique per row (UNIQUE index). */
   nonce: string;
@@ -190,7 +190,7 @@ function timingSafeEqual(left: string, right: string): boolean {
 
 export type QueueReason = 'start' | 'poll' | 'webhook' | 'cancel';
 
-export interface QueueMessage {
+interface QueueMessage {
   v: 1;
   attempt_id: string;
   dispatch_no: string;

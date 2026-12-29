@@ -7,12 +7,12 @@
  * crosses the API boundary. Validation errors carry fixed text only, never caller or model content.
  */
 
-export const MAX_TOOLS = 32;
-export const MAX_SCHEMA_BYTES = 16 * 1024;
-export const MAX_TOOL_DESCRIPTION_CHARS = 4_096;
-export const MAX_TOOL_CALLS = 16;
-export const MAX_TOOL_ARGUMENT_BYTES = 16 * 1024;
-export const MAX_IMAGES = 4;
+const MAX_TOOLS = 32;
+const MAX_SCHEMA_BYTES = 16 * 1024;
+const MAX_TOOL_DESCRIPTION_CHARS = 4_096;
+const MAX_TOOL_CALLS = 16;
+const MAX_TOOL_ARGUMENT_BYTES = 16 * 1024;
+const MAX_IMAGES = 4;
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const CALL_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -46,7 +46,7 @@ function jsonBytes(value: unknown): number {
 
 // ---- tools ----------------------------------------------------------------------------------
 
-export interface ParsedTools {
+interface ParsedTools {
   /** Provider-shaped tool list, or null when the request has no tools. */
   tools: Array<Record<string, unknown>> | null;
   names: Set<string>;
@@ -132,12 +132,12 @@ export function parseJsonSchemaFormat(format: Record<string, unknown>): { format
 
 // ---- messages -------------------------------------------------------------------------------
 
-export interface ImageLimits {
+interface ImageLimits {
   maxImageBytes: number;
   maxTotalImageBytes: number;
 }
 
-export interface ParsedMessages {
+interface ParsedMessages {
   /** Provider-shaped (OpenAI chat-completions) messages, before the language policy. */
   messages: Array<Record<string, unknown>>;
   imageCount: number;

@@ -6,7 +6,7 @@ import type { AuthResult } from './auth.js';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,127}$/;
 export type WorkspaceAuthResult = AuthResult & { workspace?: string; authorization?: string };
-export interface WorkspaceAuthenticator {
+interface WorkspaceAuthenticator {
   configurationError: string | null;
   authenticate(req: any, requiredScope: string): Promise<WorkspaceAuthResult>;
   verifyService(token: string): Promise<void>;
