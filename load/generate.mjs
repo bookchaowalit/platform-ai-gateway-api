@@ -16,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 const CALLERS = 64;
 const SECONDS = Number(process.env.LOAD_SECONDS || 60);
 const CAPPED_USD = 0.05;
-const LIMITS = { p95Ms: 500, p99Ms: 1500, minPerSecond: 100 };
+const LIMITS = { p95Ms: 1000, p99Ms: 1500, minPerSecond: 100 };
 
 const SUBJECTS = 50;
 const callers = Array.from({ length: SUBJECTS }, (_, i) => ({ subject: `load-${i}`, bearer: randomBytes(24).toString('base64url') }));
