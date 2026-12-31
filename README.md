@@ -34,6 +34,16 @@ npm run build       # also installs api/ai-gateway-service deps (@sentry/node), 
 npm run typecheck   # tsc --noEmit, strict, over api/, mcp/ and tests/
 ```
 
+`npm test` includes the property tests (`tests/property.test.ts`): budgets under concurrent calls, the ledger's
+holds, backup and restore, the request limiter and token permissions, each over generated inputs.
+
+Two checks are run by hand, not in CI:
+
+- `npm run test:load`: the service on this machine with a throw-away ledger and a stand-in provider (no paid call).
+  64 callers for 60 s, then 2,000 requests against a small budget. The limits are at the top of `load/generate.mjs`.
+- `npm run test:mutation`: how many small breakages of the budget, token and ledger files the tests notice
+  (`stryker.config.json`; about 40 minutes on 16 cores).
+
 ## Deploy
 
 Railway variables hold every secret (`API_TOKENS_JSON`, upstream keys, `SENTRY_DSN`);
