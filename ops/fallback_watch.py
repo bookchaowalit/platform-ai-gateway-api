@@ -4,7 +4,8 @@
   activity  read GET /api/ai/status; send a Telegram alert for every fallback run since the
             previous scheduled slot (the primary provider is failing over).
   probe     call POST /api/ai/fallback-probe: the gateway sends one short request straight to its
-            configured fallback, with its own key, budget and telemetry; alert when it fails.
+            configured fallback, with its own key, budget and telemetry; alert when it fails. A
+            fallback that is switched off (no base URL and no fallback model) is not a failure.
   notify    send one Telegram message given on the command line.
 
 Environment: GATEWAY_URL (default https://api.bookchaowalit.com), GATEWAY_STATUS_TOKEN (scoped
@@ -156,6 +157,15 @@ def activity(now: dt.datetime | None = None) -> int:
     return 0
 
 
+def _switched_off(url: str, token: str) -> bool:
+    """True only when the status is readable, the gateway is configured and no fallback provider is set."""
+    try:
+        status = _request(url + "/api/ai/status", token=token)
+        return status["configured"] is True and status["fallback_provider"]["base_url_configured"] is False
+    except Exception:  # noqa: BLE001 - whatever is wrong with the status, the probe's own failure is reported
+        return False
+
+
 def probe() -> int:
     url, token = _base()
     try:
@@ -174,6 +184,10 @@ def probe() -> int:
     print(json.dumps({k: result.get(k) for k in keys if k in result}))
     if result.get("ok") is True:
         print("fallback probe ok")
+        return 0
+    # The gateway gives this code only when its whole configuration is valid and no fallback model is set.
+    if (result.get("http"), result.get("code")) == (503, "provider_fallback_not_configured") and _switched_off(url, token):
+        print("fallback is switched off: nothing to probe")
         return 0
     detail = ", ".join(f"{k}={result[k]}" for k in ("http", "code", "error", "provider", "answered") if k in result)
     send_telegram(

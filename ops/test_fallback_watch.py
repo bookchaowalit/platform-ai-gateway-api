@@ -1,5 +1,6 @@
 """Tests for ops/fallback_watch.py (stdlib unittest): python3 -m unittest ops/test_fallback_watch.py"""
 import datetime as dt
+import http.client
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import fallback_watch as fw  # noqa: E402
 UTC = dt.timezone.utc
 ENV = {"GATEWAY_STATUS_TOKEN": "t0k", "TELEGRAM_BOT_TOKEN": "bot", "TELEGRAM_CHAT_ID": "42"}
 GROQ = {"configured": True, "name": "groq"}
+OFF = {"configured": True, "fallback_provider": {"configured": False, "name": None, "base_url_configured": False}}
 NOW = dt.datetime(2026, 11, 29, 14, 12, 30, tzinfo=UTC)
 
 
@@ -172,6 +174,34 @@ class Probe(unittest.TestCase):
         rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": {"ok": False, "provider": "groq", "answered": False}})
         self.assertEqual(rc, 1)
         self.assertEqual(sent[-1][0], "telegram")
+
+    def _refused(self, status, http=503, code="provider_fallback_not_configured"):
+        body = io.BytesIO(json.dumps({"code": code}).encode())
+        error = urllib.error.HTTPError("u", http, "Refused", {}, body)  # type: ignore[arg-type]
+        return run(fw.probe, {"/api/ai/fallback-probe": error, "/api/ai/status": status})
+
+    def test_probe_switched_off_sends_nothing(self):
+        rc, sent, output = self._refused(OFF)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("telegram", [s[0] for s in sent])
+        self.assertIn("switched off", output)
+
+    def test_probe_half_configured_or_unknown_still_alerts(self):
+        half = {**OFF, "fallback_provider": {"configured": False, "base_url_configured": True}}
+        for status in (half, {**OFF, "configured": False}, {}, None, urllib.error.URLError("down"),
+                       http.client.IncompleteRead(b"")):
+            with self.subTest(status=status):
+                rc, sent, _ = self._refused(status)
+                self.assertEqual(rc, 1)
+                self.assertEqual(sent[-1][0], "telegram")
+                self.assertIn("provider_fallback_not_configured", sent[-1][1])
+
+    def test_probe_other_refusals_alert_also_when_switched_off(self):
+        for status, code in ((503, "not_configured"), (403, "insufficient_scope"), (503, None)):
+            with self.subTest(status=status, code=code):
+                rc, sent, _ = self._refused(OFF, status, code)
+                self.assertEqual(rc, 1)
+                self.assertEqual(sent[-1][0], "telegram")
 
 
 if __name__ == "__main__":
