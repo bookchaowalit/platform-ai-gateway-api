@@ -20,6 +20,7 @@ function env(overrides: Partial<WorkerEnv> = {}) {
     MEDIA_QUEUE: { send: async (body, options) => { sent.push({ body, delaySeconds: options?.delaySeconds }); } },
     MEDIA_DLQ: { send: async () => undefined, metrics: async () => ({ backlogCount: 0 }) },
     MEDIA_BUCKET: {
+      head: async () => null,
       put: async (key, value, options) => {
         objects.set(key, { bytes: typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value as ArrayBuffer), contentType: options?.httpMetadata?.contentType, meta: options?.customMetadata });
         return {};
@@ -111,6 +112,19 @@ test('SPEC-003 worker /healthz is 503 while the DLQ has a backlog', async () => 
   const backlog = env({ MEDIA_DLQ: { send: async () => undefined, metrics: async () => ({ backlogCount: 2 }) } }).env;
   assert.equal((await handleFetch(new Request('https://w/healthz'), backlog)).status, 503);
   assert.equal((await handleFetch(new Request('https://w/webhooks/openai/x/y/z', { method: 'POST' }), env().env)).status, 404, 'webhooks are P2');
+});
+
+test('worker /readyz is 503 without a reason when the bucket cannot be reached', async () => {
+  const ready = async (e: WorkerEnv) => {
+    const res = await handleFetch(new Request('https://w/readyz'), e);
+    return [res.status, await res.json()];
+  };
+  const base = env().env;
+  assert.deepEqual(await ready(base), [200, { status: 'ready' }]);
+  const down = { ...base.MEDIA_BUCKET, head: async () => { throw new Error('bucket name'); } };
+  assert.deepEqual(await ready({ ...base, MEDIA_BUCKET: down }), [503, { status: 'not_ready' }]);
+  const unbound = { ...base, MEDIA_BUCKET: undefined } as unknown as WorkerEnv;
+  assert.deepEqual(await ready(unbound), [503, { status: 'not_ready' }]);
 });
 
 // ---------------------------------------------------------------- queue consumer

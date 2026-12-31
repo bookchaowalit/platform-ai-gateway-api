@@ -24,6 +24,7 @@ export interface BucketLike {
   put(key: string, value: ArrayBuffer | Uint8Array | string, options?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }): Promise<unknown>;
   get?(key: string): Promise<{ text(): Promise<string> } | null>;
   delete?(key: string): Promise<void>;
+  head?(key: string): Promise<unknown>;
 }
 
 /** A completed report that could not be delivered is kept here until a later lease delivers it. */
@@ -150,6 +151,13 @@ export async function handleFetch(request: Request, env: WorkerEnv): Promise<Res
       // Report the read failure without exposing details from the binding.
     }
     return json({ ok: false, dlq_backlog: null, reason: 'dlq_check_unavailable' }, 503);
+  }
+  if (pathname === '/readyz' && request.method === 'GET') { // can it reach its bucket? yes or no, nothing else
+    const up = await (async () => {
+      if (!env.MEDIA_BUCKET.head) throw new Error('no storage');
+      await env.MEDIA_BUCKET.head('readyz');
+    })().then(() => true, () => false);
+    return json({ status: up ? 'ready' : 'not_ready' }, up ? 200 : 503);
   }
   if (pathname === '/enqueue' && request.method === 'POST') {
     const token = bearer(request);
