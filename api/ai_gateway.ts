@@ -57,6 +57,8 @@ interface AiGenerateRequest {
   parallel_tool_calls?: boolean;
   profile?: AiProfile;
   privacy_class?: AiPrivacyClass;
+  /** Answer with exactly this model or refuse with 409 before any provider call; the fallback model is never used. */
+  only_model?: string;
   token_budget?: number;
   max_output_tokens?: number;
   temperature?: number;
@@ -678,6 +680,8 @@ interface ValidatedRequest {
   messages: Array<Record<string, unknown>>;
   profile: AiProfile;
   privacyClass: AiPrivacyClass;
+  /** The one model the caller pays for; null = the profile's model and its fallback. */
+  onlyModel: string | null;
   tokenBudget: number;
   maxOutputTokens: number;
   temperature: number;
@@ -783,6 +787,11 @@ function validateRequestBody(
     throw new AiGatewayError(403, 'Hosted AI generation is disabled for private or restricted data');
   }
 
+  // Present but not a model name (null included) is refused: a caller that names its model must never get another one.
+  if (value.only_model !== undefined && (typeof value.only_model !== 'string' || safeName(value.only_model, '') !== value.only_model || value.only_model === '')) {
+    throw new AiGatewayError(400, 'only_model must be a model name');
+  }
+
   const tools = parseTools(value);
   const parsed = parseMessages(value.messages, tools, config.maxContextChars, {
     maxImageBytes: config.maxImageBytes,
@@ -847,6 +856,7 @@ function validateRequestBody(
     messages: messagesWithLanguagePolicy,
     profile,
     privacyClass,
+    onlyModel: value.only_model === undefined ? null : value.only_model as string,
     tokenBudget,
     maxOutputTokens,
     temperature,
@@ -1076,6 +1086,10 @@ function chooseModels(config: GatewayConfig, request: ValidatedRequest, options:
   // SPEC-004: a scoped subject may have its own model and prices for this profile, with no fallback.
   const subjectModel = options.modelSubject ? config.subjectModels.get(options.modelSubject)?.[request.profile] : undefined;
   const primaryModel = subjectModel?.model ?? config.models[request.profile];
+  // Before any reservation or provider call, so a refusal costs nothing.
+  if (request.onlyModel !== null && request.onlyModel !== primaryModel) {
+    throw new AiGatewayError(409, 'only_model is not the model of this profile');
+  }
   // Private data goes to a fallback model only when the owner attested that provider too.
   const privateFallbackAllowed = privateRoutes.fallbackAttested
     && (!config.fallbackTarget.secondProvider || privateRoutes.secondProviderAttested);
@@ -1084,7 +1098,7 @@ function chooseModels(config: GatewayConfig, request: ValidatedRequest, options:
   // SPEC-007 AC-16: an image is never sent to a fallback model known to read text only.
   const imageFallbackAllowed = request.imageCount === 0
     || !capabilityRegistry.text_only_models.includes(config.fallbackModels[request.profile] ?? '');
-  const fallbackModel = subjectModel || !imageFallbackAllowed || (request.privacyClass === 'private' && !privateFallbackAllowed)
+  const fallbackModel = subjectModel || request.onlyModel !== null || !imageFallbackAllowed || (request.privacyClass === 'private' && !privateFallbackAllowed)
     || (request.answer && config.fallbackTarget.secondProvider)
     ? null
     : config.fallbackModels[request.profile];

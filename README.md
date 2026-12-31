@@ -91,6 +91,9 @@ generate path: auth, rate limit, shared admission, budget reserve/settle and tel
 - Cost: tokens at the normal rate card plus `searches x AI_ANSWER_SEARCH_USD_PER_CALL`. The reservation covers
   `max_searches` searches and `AI_ANSWER_SEARCH_INPUT_TOKENS_PER_CALL` search-content input tokens per search.
 - Fallback goes only to a fallback model on the same provider; a SPEC-005 second provider is never used here.
+- `only_model` (optional, also on `/api/ai/generate`): the exact model name the caller pays for. The fallback model is
+  then never called, and when the profile's model is another one the answer is 409 `model_not_available` before any
+  budget is reserved or provider called.
 
 | Variable | Default | Meaning |
 |---|---|---|

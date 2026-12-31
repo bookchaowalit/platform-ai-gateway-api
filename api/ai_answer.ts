@@ -19,7 +19,7 @@ const ANSWER_DEFAULT_SEARCH_INPUT_TOKENS = 8_000;
 
 /** Body fields /api/ai/answer accepts; anything else is refused (SPEC-006 AC-10). */
 const ANSWER_FIELDS = new Set([
-  'route', 'prompt_version', 'profile', 'privacy_class', 'token_budget', 'max_output_tokens', 'reasoning_effort', 'messages', 'search',
+  'route', 'prompt_version', 'profile', 'privacy_class', 'token_budget', 'max_output_tokens', 'reasoning_effort', 'messages', 'search', 'only_model',
 ]);
 
 const CONTEXT_SIZES = new Set(['low', 'medium', 'high']);
