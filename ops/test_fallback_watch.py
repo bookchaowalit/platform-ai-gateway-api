@@ -15,6 +15,9 @@ import fallback_watch as fw  # noqa: E402
 UTC = dt.timezone.utc
 ENV = {"GATEWAY_STATUS_TOKEN": "t0k", "TELEGRAM_BOT_TOKEN": "bot", "TELEGRAM_CHAT_ID": "42"}
 GROQ = {"configured": True, "name": "groq"}
+ON = {"fallback_provider": {**GROQ, "base_url_configured": True}, "fallback_models": {"fast": "m", "balanced": "m"}}
+OFF = {"fallback_provider": {"configured": False, "name": None, "base_url_configured": False},
+       "fallback_models": {"fast": None, "balanced": None}}
 NOW = dt.datetime(2026, 11, 29, 14, 12, 30, tzinfo=UTC)
 
 
@@ -163,15 +166,35 @@ class Probe(unittest.TestCase):
 
     def test_probe_http_error_alerts(self):
         error = urllib.error.HTTPError("u", 502, "Bad", {}, io.BytesIO(b'{"code": "provider_auth"}'))  # type: ignore[arg-type]
-        rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": error})
+        rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": error, "/api/ai/status": ON})
         self.assertEqual(rc, 1)
         self.assertEqual(sent[-1][0], "telegram")
         self.assertIn("provider_auth", sent[-1][1])
 
     def test_probe_not_answered_alerts(self):
-        rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": {"ok": False, "provider": "groq", "answered": False}})
+        rc, sent, _ = run(fw.probe, {"/api/ai/fallback-probe": {"ok": False, "provider": "groq", "answered": False},
+                                        "/api/ai/status": ON})
         self.assertEqual(rc, 1)
         self.assertEqual(sent[-1][0], "telegram")
+
+    def _refused(self, status):
+        error = urllib.error.HTTPError("u", 503, "Unavailable", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+        return run(fw.probe, {"/api/ai/fallback-probe": error, "/api/ai/status": status})
+
+    def test_probe_switched_off_sends_nothing(self):
+        rc, sent, output = self._refused(OFF)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("telegram", [s[0] for s in sent])
+        self.assertIn("switched off", output)
+
+    def test_probe_half_configured_or_unknown_still_alerts(self):
+        broken = {**OFF, "fallback_provider": {"configured": False, "base_url_configured": True}}
+        model_left = {**OFF, "fallback_models": {"fast": "m", "balanced": None}}
+        for status in (broken, model_left, {}, urllib.error.URLError("down")):
+            with self.subTest(status=status):
+                rc, sent, _ = self._refused(status)
+                self.assertEqual(rc, 1)
+                self.assertEqual(sent[-1][0], "telegram")
 
 
 if __name__ == "__main__":

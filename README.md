@@ -157,7 +157,8 @@ Two workflows run from the jobs queue:
   heartbeat (3 h) reports the skip, and `last_24h` / `recent` still show what happened. The reason comes from the
   event (`provider_auth` = the primary key was refused, `network_error`, …).
 - `fallback-probe.yml`, Mondays 01:42 UTC (`ai-fallback-probe`): calls the probe route and alerts
-  when the fallback no longer answers.
+  when the fallback no longer answers. With the fallback switched off (`AI_GATEWAY_FALLBACK_BASE_URL`
+  and every fallback model empty) it reports that and passes.
 
 Both post uptime heartbeats of the same names. Repository secrets: `GATEWAY_STATUS_TOKEN` (subject
 `fallback-watch`, scopes `api:read` + `ai:probe`; value in Infisical `/fallback-watch`),
