@@ -1,7 +1,7 @@
 {
   "testRunner": "command",
   "commandRunner": {
-    "command": "npx tsx --test --test-force-exit tests/property.test.ts tests/ai_budget.test.ts tests/ai_ledger.test.ts tests/auth.test.ts tests/ai_gateway_service.test.ts tests/media_jobs.test.ts"
+    "command": "npx tsx --test --test-force-exit tests/property.test.ts tests/ai_budget.test.ts tests/ai_ledger.test.ts tests/auth.test.ts tests/auth_config.test.ts tests/ai_gateway_service.test.ts tests/media_jobs.test.ts"
   },
   "mutate": [
     "api/ai_budget.ts",
