@@ -60,6 +60,8 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
   (default 3, hard cap 5), sent as Responses `max_tool_calls`; `allowed_domains` 0–20 bare hostnames.
 - The gateway sets `user_location: {type: "approximate", country: "TH", timezone: "Asia/Bangkok"}` so results are not
   US-default, and prepends the existing Thai language system message.
+- `only_model` (optional, added 2026-12-31, also on `/generate`): the exact model name to answer with. No fallback model
+  is called; when the caller's profile runs another model → 409 `model_not_available`, before any spend.
 - Unknown fields → 400 with a fixed message (same rule as SPEC-002).
 
 ### 3.2 Response (200)
@@ -115,6 +117,7 @@ Config (Railway variables): `AI_ANSWER_ENABLED` (default off), `AI_ANSWER_SEARCH
 | AC-09 | `user_location` TH and the Thai system message are always sent; caller cannot override location |
 | AC-10 | Unknown body fields, bad `allowed_domains` (scheme, path, > 20) and `max_searches` above the cap → 400 |
 | AC-11 | Provider 5xx/timeout → fallback model if configured and Responses-capable, else 502; reservation released |
+| AC-13 | `only_model` set → a failed primary is not sent to the fallback model; another profile model → 409 with no reservation and no provider call; not a model name → 400 |
 | AC-12 | `/api/ai/status` shows the `answer` block; the MCP status tool passes it through (read-only) |
 
 ## 6. Rollout

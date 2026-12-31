@@ -252,6 +252,41 @@ test('SPEC-006 AC-11 a primary 5xx falls back to the fallback model on the same 
   }
 });
 
+test('SPEC-006 AC-13 only_model never pays for the fallback model', async () => {
+  const env = answerEnv({ AI_GATEWAY_FALLBACK_MODEL: 'backup-model' });
+  const provider = fakeResponses((_call, body) => body.model === 'backup-model' ? responsesPayload() : new Response('{}', { status: 500 }));
+  try {
+    for (const mode of ['answer', 'generate'] as const) {
+      provider.calls.length = 0;
+      await assert.rejects(() => generateAi({ ...base, only_model: 'test-model' }, env, { mode }), (error: unknown) => error instanceof AiGatewayError && error.status === 502);
+      assert.deepEqual(provider.calls.map((call) => call.body.model), ['test-model'], mode);
+    }
+  } finally {
+    provider.restore();
+  }
+});
+
+test('SPEC-006 AC-13 only_model is refused before any spend when the profile runs another model', async () => {
+  const provider = fakeResponses();
+  const reserved: Array<number | null> = [];
+  const options = { mode: 'answer' as const, budgetGuard: { reserve: async (cost: number | null) => { reserved.push(cost); return () => undefined; } } };
+  try {
+    // The fallback model does not count either: it is not what the profile runs.
+    for (const name of ['another-model', 'test-model-2', 'backup-model']) {
+      await assert.rejects(() => generateAi({ ...base, only_model: name }, answerEnv({ AI_GATEWAY_FALLBACK_MODEL: 'backup-model' }), options),
+        (error: unknown) => error instanceof AiGatewayError && error.status === 409, name);
+    }
+    assert.equal(provider.calls.length, 0);
+    assert.deepEqual(reserved, []);
+    const { response } = await generateAi({ ...base, only_model: 'test-model' }, answerEnv(), options);
+    assert.equal(response.model, 'test-model');
+    assert.equal(response.fallback_used, false);
+  } finally {
+    provider.restore();
+  }
+  for (const bad of [null, '', ' test-model', 5, ['test-model'], 'a b']) await expectStatus({ ...base, only_model: bad }, 400, answerEnv(), /only_model/);
+});
+
 test('SPEC-006 AC-11 no fallback to a second provider, which may not serve the Responses API', async () => {
   const env = answerEnv({
     AI_GATEWAY_FALLBACK_MODEL: 'other-model',
@@ -394,5 +429,15 @@ test('SPEC-006 AC-02 the answer route needs ai:search and returns citations', as
 
     const status: any = await (await fetch(`${url}/api/ai/status`, { headers: { Authorization: `Bearer ${SEARCH_TOKEN}` } })).json();
     assert.equal(status.answer.enabled, true);
+  });
+});
+
+test('SPEC-006 AC-13 the service names the refusal and calls no provider', async () => {
+  await withService({ AI_ANSWER_ENABLED: 'true', AI_ANSWER_SEARCH_USD_PER_CALL: '0.01' }, async (url, paths) => {
+    const refused = await postAnswer(url, SEARCH_TOKEN, { ...base, only_model: 'another-model' });
+    assert.equal(refused.status, 409);
+    assert.equal(((await refused.json()) as any).code, 'model_not_available');
+    assert.equal(paths.length, 0);
+    assert.equal((await postAnswer(url, SEARCH_TOKEN, { ...base, only_model: 'gpt-test' })).status, 200);
   });
 });

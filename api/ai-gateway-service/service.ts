@@ -264,6 +264,7 @@ function errorCode(error: AiGatewayError): string {
   }
   if (error.status === 400) return 'invalid_request';
   if (error.status === 403) return 'privacy_class_denied';
+  if (error.status === 409) return 'model_not_available';
   return 'gateway_error';
 }
 
