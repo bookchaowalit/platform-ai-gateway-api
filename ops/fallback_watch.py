@@ -158,14 +158,12 @@ def activity(now: dt.datetime | None = None) -> int:
 
 
 def _switched_off(url: str, token: str) -> bool:
-    """True only when the status says that neither a fallback provider nor a fallback model is set."""
+    """True only when the status is readable, the gateway is configured and no fallback provider is set."""
     try:
         status = _request(url + "/api/ai/status", token=token)
-    except (urllib.error.URLError, TimeoutError, ValueError):
+        return status["configured"] is True and status["fallback_provider"]["base_url_configured"] is False
+    except Exception:  # noqa: BLE001 - whatever is wrong with the status, the probe's own failure is reported
         return False
-    provider, models = status.get("fallback_provider"), status.get("fallback_models")
-    return (isinstance(provider, dict) and provider.get("base_url_configured") is False
-            and isinstance(models, dict) and bool(models) and not any(models.values()))
 
 
 def probe() -> int:
@@ -187,7 +185,8 @@ def probe() -> int:
     if result.get("ok") is True:
         print("fallback probe ok")
         return 0
-    if _switched_off(url, token):
+    # The gateway gives this code only when its whole configuration is valid and no fallback model is set.
+    if (result.get("http"), result.get("code")) == (503, "provider_fallback_not_configured") and _switched_off(url, token):
         print("fallback is switched off: nothing to probe")
         return 0
     detail = ", ".join(f"{k}={result[k]}" for k in ("http", "code", "error", "provider", "answered") if k in result)
