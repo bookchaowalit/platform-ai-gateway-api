@@ -9,13 +9,17 @@
   },
   "scripts": {
     "test": "tsx --test tests/*.ts",
+    "test:load": "node load/generate.mjs",
+    "test:mutation": "stryker run",
     "typecheck": "tsc --noEmit -p .",
     "build": "npm --prefix api/ai-gateway-service ci --no-audit --no-fund && npm --prefix api/ai-gateway-service run build",
     "mcp": "node mcp/bin.mjs",
     "mcp:answer": "node mcp/answer-bin.mjs"
   },
   "devDependencies": {
+    "@stryker-mutator/core": "^10.3.0",
     "@types/node": "^26.6.1",
+    "fast-check": "^5.0.1",
     "tsx": "^4.23.13",
     "typescript": "^7.0.2"
   },
@@ -27,5 +31,13 @@
   "bin": {
     "ai-gateway-mcp": "mcp/bin.mjs",
     "ai-answer-mcp": "mcp/answer-bin.mjs"
+  },
+  "overrides": {
+    "@stryker-mutator/core": {
+      "minimatch": "^11.0.8"
+    },
+    "typed-rest-client": {
+      "qs": "^6.16.1"
+    }
   }
 }

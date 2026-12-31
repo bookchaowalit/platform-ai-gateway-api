@@ -3,3 +3,5 @@ dist/
 *.sqlite
 .env
 .env.*
+reports/
+.stryker-tmp/

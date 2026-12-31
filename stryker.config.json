@@ -1,0 +1,17 @@
+{
+  "testRunner": "command",
+  "commandRunner": {
+    "command": "npx tsx --test --test-force-exit tests/property.test.ts tests/ai_budget.test.ts tests/ai_ledger.test.ts tests/auth.test.ts tests/ai_gateway_service.test.ts tests/media_jobs.test.ts"
+  },
+  "mutate": [
+    "api/ai_budget.ts",
+    "api/auth.ts",
+    "api/ai-gateway-service/store.ts",
+    "api/ai-gateway-service/ledger.ts"
+  ],
+  "ignorePatterns": ["dist", "reports", "DOCPACK", "docs", "workers/media-worker/node_modules"],
+  "coverageAnalysis": "off",
+  "concurrency": 4,
+  "timeoutMS": 60000,
+  "reporters": ["clear-text", "progress", "json"]
+}

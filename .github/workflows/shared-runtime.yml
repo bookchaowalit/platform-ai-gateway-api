@@ -42,5 +42,10 @@ jobs:
           python -m pip install 'platform-backend-core @ git+https://github.com/bookchaowalit-backend/platform-backend-core.git@d00e0119c2e47da3942d9c7b4b88828953f8bc5a'
           python -m pip install 'platform-data @ git+https://github.com/bookchaowalit-backend/platform-data.git@2441e9e4175a28c9a67e1ed2eeec2cd897a79a99'
       - run: npm ci
-      - run: npm test
+      # Everything the test needs is installed here, so a skipped test is a broken setup: fail on it.
+      - name: npm test (no test may be skipped)
+        shell: bash
+        run: |
+          npm test 2>&1 | tee "$RUNNER_TEMP/test-output.log"
+          grep -qE '^(#|ℹ) skipped 0$' "$RUNNER_TEMP/test-output.log" || { echo "::error::a test was skipped, or the result could not be read"; exit 1; }
       - run: npm run build
