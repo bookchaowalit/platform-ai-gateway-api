@@ -29,8 +29,8 @@ export interface Question {
   thai?: boolean;
   json_mode?: boolean;
   /** Hand-written answers that prove the rules accept a right answer and refuse a wrong one. */
-  example_pass: string;
-  example_fail: string;
+  example_pass: string | string[];
+  example_fail: string | string[];
 }
 
 interface QuestionSet {
@@ -60,8 +60,7 @@ function normalize(answer: string): string {
 }
 
 function parseJson(answer: string): unknown {
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(answer.trim());
-  try { return JSON.parse(fenced ? fenced[1] : answer); } catch { return undefined; }
+  try { return JSON.parse(answer); } catch { return undefined; }
 }
 
 /** What is wrong with the answer; empty = it passes. */
@@ -70,7 +69,7 @@ export function grade(question: Question, answer: string): string[] {
   const problems: string[] = [];
   for (const pattern of question.all ?? []) if (!new RegExp(pattern, 'i').test(text)) problems.push(`missing /${pattern}/`);
   for (const pattern of question.none ?? []) if (new RegExp(pattern, 'i').test(text)) problems.push(`has forbidden /${pattern}/`);
-  if (question.number !== undefined && !new RegExp(`(?<![\\d.])${question.number}(\\.0+)?(?!\\d|\\.\\d)`).test(text)) problems.push(`missing number ${question.number}`);
+  if (question.number !== undefined && !new RegExp(`(?<![\\d.]|(?:^|[^\\w])[-−])${question.number}(\\.0+)?(?!\\d|\\.\\d)`).test(text)) problems.push(`missing number ${question.number}`);
   if (question.json !== undefined && !isDeepStrictEqual(parseJson(answer), question.json)) problems.push(`is not the JSON ${JSON.stringify(question.json)}`);
   if (question.max_chars !== undefined && text.length > question.max_chars) problems.push(`longer than ${question.max_chars} characters`);
   if (question.thai !== false && !/[ก-๙]/.test(text)) problems.push('not in Thai');
@@ -79,7 +78,8 @@ export function grade(question: Question, answer: string): string[] {
 
 /** The gateway env of the run. Throws on anything that could reach a paid model. */
 export function localEnv(baseUrl: string, model: string): NodeJS.ProcessEnv {
-  const { hostname } = new URL(baseUrl);
+  const { hostname, username, password, search, hash } = new URL(baseUrl);
+  if (username || password || search || hash) throw new Error('AI_EVAL_BASE_URL must not hold credentials, a query or a fragment');
   if (!['localhost', '127.0.0.1', '[::1]'].includes(hostname)) throw new Error('AI_EVAL_BASE_URL must be a model server on this machine (loopback)');
   // Ollama serves its hosted models through the same loopback port under a "cloud" tag.
   if (/[:-]cloud$/i.test(model)) throw new Error('AI_EVAL_MODEL must be a model that runs on this machine, not a cloud model');
@@ -138,17 +138,29 @@ export function verdict(results: Result[]): { passed: number; mustPassFailed: st
   return { passed, mustPassFailed, ok: passed >= SET.criteria.min_passed && mustPassFailed.length === 0 };
 }
 
+/** 0 passed, 1 failed, 2 when no question got an answer: that says nothing about the answers. */
+export function exitCodeOf(results: Result[]): 0 | 1 | 2 {
+  if (results.every((result) => result.answer === null)) return 2;
+  return verdict(results).ok ? 0 : 1;
+}
+
+export function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
+}
+
 async function checkServer(baseUrl: string, model: string): Promise<void> {
   const hint = `Start a local OpenAI-compatible server with the model first (Ollama: \`ollama pull ${model}\`).`;
+  const { origin } = new URL(baseUrl);
   let listed: any;
   try {
     const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, { redirect: 'error', signal: AbortSignal.timeout(5_000) });
     listed = await response.json();
   } catch {
-    throw new Error(`No model server answers at ${baseUrl}. ${hint}`);
+    throw new Error(`No model server answers at ${origin}. ${hint}`);
   }
   const names = Array.isArray(listed?.data) ? listed.data.map((entry: any) => entry?.id) : [];
-  if (!names.includes(model)) throw new Error(`The server at ${baseUrl} does not have the model ${model}. ${hint}`);
+  if (!names.includes(model)) throw new Error(`The server at ${origin} does not have the model ${model}. ${hint}`);
 }
 
 async function main(): Promise<number> {
@@ -170,12 +182,17 @@ async function main(): Promise<number> {
     console.log(`${problems.length === 0 ? 'PASS' : 'FAIL'} ${question.id}`);
     if (problems.length > 0) console.log(`     ${problems.join('; ')}\n     answer: ${JSON.stringify(answer)}`);
   }
+  const exitCode = exitCodeOf(results);
+  if (exitCode === 2) {
+    console.error('\nCOULD NOT RUN: the model server answered no question');
+    return exitCode;
+  }
   const { passed, mustPassFailed, ok } = verdict(results);
-  const latencies = results.flatMap((result) => result.latencyMs ?? []).sort((a, b) => a - b);
+  const latencies = results.flatMap((result) => result.latencyMs ?? []);
   const cost = results.reduce((sum, result) => sum + (result.costUsd ?? 0), 0);
   console.log(`\n${ok ? 'PASSED' : 'FAILED'}: ${passed}/${results.length} right; "${mustPass}" wrong: ${mustPassFailed.join(', ') || 'none'}`);
-  if (latencies.length > 0) console.log(`Median answer time ${Math.round(latencies[Math.floor(latencies.length / 2)])} ms (${CONCURRENCY} at a time); cost $${cost}`);
-  return ok ? 0 : 1;
+  if (latencies.length > 0) console.log(`Median answer time ${Math.round(median(latencies))} ms (${CONCURRENCY} at a time); cost $${cost}`);
+  return exitCode;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main();

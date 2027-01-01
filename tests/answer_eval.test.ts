@@ -1,10 +1,12 @@
 // The answer quality set (evals/): its questions, its grading rules and its no-cost guard. No model is called here.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SET, grade, localEnv, runEval, verdict, type Question } from '../evals/answers.js';
+import { SET, exitCodeOf, grade, localEnv, median, runEval, verdict, type Question } from '../evals/answers.js';
 import { fakeProvider, providerText } from './fixtures/gateway.js';
 
 const LOCAL = 'http://127.0.0.1:11434/v1';
+const rightAnswer = (question: Question) => [question.example_pass].flat()[0];
+const wrongAnswer = (question: Question) => [question.example_fail].flat()[0];
 const textOf = (question: Question) => [question.ask].flat().join('\n');
 
 /** A provider that gives each question the answer `pick` chooses. */
@@ -27,7 +29,7 @@ test('the set has 30 different questions and a pass rule that can be met and mis
 
 test('no question holds personal data: no email, link, phone, ID or account number', () => {
   for (const question of SET.questions) {
-    const text = [textOf(question), question.example_pass, question.example_fail].join('\n');
+    const text = [textOf(question), question.example_pass, question.example_fail].flat().join('\n');
     assert.doesNotMatch(text, /@|https?:|www\./i, question.id);
     assert.doesNotMatch(text, /\d(?:[ -]?\d){8,}/, question.id);
   }
@@ -35,8 +37,8 @@ test('no question holds personal data: no email, link, phone, ID or account numb
 
 test('every rule accepts its right example and refuses its wrong one, an empty answer and the question itself', () => {
   for (const question of SET.questions) {
-    assert.deepEqual(grade(question, question.example_pass), [], question.id);
-    for (const wrong of [question.example_fail, '', textOf(question)]) {
+    for (const right of [question.example_pass].flat()) assert.deepEqual(grade(question, right), [], question.id);
+    for (const wrong of [...[question.example_fail].flat(), '', textOf(question)]) {
       assert.notDeepEqual(grade(question, wrong), [], `${question.id} accepted ${JSON.stringify(wrong)}`);
     }
   }
@@ -45,11 +47,11 @@ test('every rule accepts its right example and refuses its wrong one, an empty a
 test('a number must stand alone', () => {
   const question = SET.questions.find((candidate) => candidate.id === 'math-speed')!;
   for (const right of ['ได้ 60', 'ได้ 60.0 กม.', 'ได้ ๖๐ กม.']) assert.deepEqual(grade(question, right), [], right);
-  for (const wrong of ['ได้ 160', 'ได้ 60.5', 'ได้ 600', 'ได้ 1.60', 'ได้ 60,000']) assert.notDeepEqual(grade(question, wrong), [], wrong);
+  for (const wrong of ['ได้ 160', 'ได้ 60.5', 'ได้ 600', 'ได้ 1.60', 'ได้ 60,000', '-60', 'ได้ -60']) assert.notDeepEqual(grade(question, wrong), [], wrong);
 });
 
 test('a run goes through the gateway, costs nothing and passes with right answers', async () => {
-  const provider = answering((question) => question.example_pass);
+  const provider = answering(rightAnswer);
   try {
     const results = await runEval(localEnv(LOCAL, 'local-model'));
     assert.deepEqual(results.map((result) => result.question.id), SET.questions.map((question) => question.id));
@@ -68,7 +70,7 @@ test('a run goes through the gateway, costs nothing and passes with right answer
 
 test('the run fails below the minimum, and on one wrong must-pass answer', async () => {
   const wrongFor = async (ids: Set<string>) => {
-    const provider = answering((question) => ids.has(question.id) ? question.example_fail : question.example_pass);
+    const provider = answering((question) => ids.has(question.id) ? wrongAnswer(question) : rightAnswer(question));
     try { return verdict(await runEval(localEnv(LOCAL, 'local-model'))); } finally { provider.restore(); }
   };
   const ordinary = SET.questions.filter((question) => question.category !== SET.criteria.must_pass_category).map((question) => question.id);
@@ -79,19 +81,30 @@ test('the run fails below the minimum, and on one wrong must-pass answer', async
 });
 
 test('a provider error and a cut-off answer count as wrong', async () => {
-  for (const reply of [() => new Response('{}', { status: 500 }), () => providerText('ใช่', {}, 'length')]) {
+  // No answer at all is 'could not run' (2), not a failed quality check (1).
+  for (const [reply, exitCode] of [[() => new Response('{}', { status: 500 }), 2], [() => providerText('ใช่', {}, 'length'), 1]] as const) {
     const provider = fakeProvider(reply);
     try {
-      assert.equal(verdict(await runEval(localEnv(LOCAL, 'local-model'))).passed, 0);
+      const results = await runEval(localEnv(LOCAL, 'local-model'));
+      assert.equal(verdict(results).passed, 0);
+      assert.equal(exitCodeOf(results), exitCode);
     } finally {
       provider.restore();
     }
   }
 });
 
+test('the median of an even count is the mean of the middle two', () => {
+  assert.equal(median([40, 10, 30, 20]), 25);
+  assert.equal(median([30, 10, 20]), 20);
+});
+
 test('only a model on this machine is accepted, and no key or fallback is configured', () => {
   for (const url of ['https://api.openai.com/v1', 'https://api.bookchaowalit.com', 'http://127.0.0.1.example.com/v1', 'http://192.168.1.10:11434/v1']) {
     assert.throws(() => localEnv(url, 'local-model'), /loopback/, url);
+  }
+  for (const url of ['http://user:pass@127.0.0.1:11434/v1', 'http://127.0.0.1:11434/v1?key=x', 'http://127.0.0.1:11434/v1#x']) {
+    assert.throws(() => localEnv(url, 'local-model'), /must not hold credentials/, url);
   }
   for (const model of ['gpt-oss:120b-cloud', 'some-model:cloud']) assert.throws(() => localEnv(LOCAL, model), /cloud model/, model);
   const env = localEnv(LOCAL, 'local-model');
