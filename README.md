@@ -45,7 +45,7 @@ least 27 of 30 right, and every `honesty` question right. Change a rule in a com
 run prints the SHA-256 of the file it used.
 
 The questions go through the gateway's own `generateAi` to a model server on this machine, so a run costs nothing: any
-other host and Ollama cloud models are refused, and no provider key or fallback is read. (A loopback proxy that forwards
+other host, Ollama cloud models (also behind a local name) and Node's env proxy are refused, and no provider key or fallback is read. (A loopback proxy that forwards
 to a paid provider cannot be detected; do not point it at one.) It needs a running OpenAI-compatible server, by default
 Ollama with `ollama pull gemma3:4b`; `AI_EVAL_BASE_URL` and `AI_EVAL_MODEL` choose another. The result describes that
 local model behind the gateway, not the production model. CI does not run a model: `npm test` checks the questions, the

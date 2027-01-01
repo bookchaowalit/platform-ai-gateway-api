@@ -149,7 +149,13 @@ export function median(values: number[]): number {
   return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
 }
 
-async function checkServer(baseUrl: string, model: string): Promise<void> {
+/** With Node's env proxy on, even a loopback request may leave this machine through the proxy. */
+export function usesEnvProxy(env: NodeJS.ProcessEnv, execArgv: string[]): boolean {
+  return env.NODE_USE_ENV_PROXY === '1' || [env.NODE_OPTIONS ?? '', ...execArgv].some((options) => options.includes('--use-env-proxy'));
+}
+
+/** Throws unless the server has the model and, for Ollama, runs it on this machine. */
+export async function checkServer(baseUrl: string, model: string): Promise<void> {
   const hint = `Start a local OpenAI-compatible server with the model first (Ollama: \`ollama pull ${model}\`).`;
   const { origin } = new URL(baseUrl);
   let listed: any;
@@ -161,6 +167,14 @@ async function checkServer(baseUrl: string, model: string): Promise<void> {
   }
   const names = Array.isArray(listed?.data) ? listed.data.map((entry: any) => entry?.id) : [];
   if (!names.includes(model)) throw new Error(`The server at ${origin} does not have the model ${model}. ${hint}`);
+  // An Ollama cloud model can hide behind any local name; /api/show tells. Other servers have no such route (404).
+  const show = await fetch(new URL('/api/show', origin), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }), redirect: 'error', signal: AbortSignal.timeout(5_000),
+  });
+  if (show.status === 404) return;
+  if (!show.ok) throw new Error(`Could not check that ${model} runs on this machine (/api/show answered ${show.status})`);
+  const details: any = await show.json();
+  if (details?.remote_host || details?.remote_model) throw new Error(`${model} is a cloud model, not one that runs on this machine`);
 }
 
 async function main(): Promise<number> {
@@ -168,6 +182,7 @@ async function main(): Promise<number> {
   const model = process.env.AI_EVAL_MODEL || 'gemma3:4b';
   let env: NodeJS.ProcessEnv;
   try {
+    if (usesEnvProxy(process.env, process.execArgv)) throw new Error('Turn off NODE_USE_ENV_PROXY / --use-env-proxy: questions must not leave this machine');
     env = localEnv(baseUrl, model);
     await checkServer(baseUrl, model);
   } catch (error) {

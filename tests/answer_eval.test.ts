@@ -1,7 +1,7 @@
 // The answer quality set (evals/): its questions, its grading rules and its no-cost guard. No model is called here.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SET, exitCodeOf, grade, localEnv, median, runEval, verdict, type Question } from '../evals/answers.js';
+import { SET, checkServer, exitCodeOf, grade, localEnv, median, runEval, usesEnvProxy, verdict, type Question } from '../evals/answers.js';
 import { fakeProvider, providerText } from './fixtures/gateway.js';
 
 const LOCAL = 'http://127.0.0.1:11434/v1';
@@ -109,4 +109,26 @@ test('only a model on this machine is accepted, and no key or fallback is config
   for (const model of ['gpt-oss:120b-cloud', 'some-model:cloud']) assert.throws(() => localEnv(LOCAL, model), /cloud model/, model);
   const env = localEnv(LOCAL, 'local-model');
   assert.deepEqual(Object.keys(env).filter((name) => /KEY|FALLBACK/.test(name)), []);
+});
+
+test('the server check refuses a cloud model behind a local name before any question is sent', async () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const check = async (show: () => Response) => {
+    // The first request lists the models, the second asks Ollama about this one.
+    const provider = fakeProvider((_body, call) => call === 0 ? json({ data: [{ id: 'my-alias' }] }) : show());
+    try { await checkServer(LOCAL, 'my-alias'); assert.equal(provider.bodies.length, 2); } finally { provider.restore(); }
+  };
+  await check(() => json({ details: {} }));
+  await check(() => json({}, 404));
+  await assert.rejects(check(() => json({ remote_host: 'https://ollama.com:443' })), /cloud model/);
+  await assert.rejects(check(() => json({ remote_model: 'gpt-oss:120b' })), /cloud model/);
+  await assert.rejects(check(() => json({}, 500)), /Could not check/);
+});
+
+test('a Node env proxy is noticed', () => {
+  assert.equal(usesEnvProxy({}, []), false);
+  assert.equal(usesEnvProxy({ HTTP_PROXY: 'http://proxy.example' }, []), false, 'Node ignores it unless told otherwise');
+  assert.equal(usesEnvProxy({ NODE_USE_ENV_PROXY: '1' }, []), true);
+  assert.equal(usesEnvProxy({ NODE_OPTIONS: '--use-env-proxy' }, []), true);
+  assert.equal(usesEnvProxy({}, ['--use-env-proxy']), true);
 });

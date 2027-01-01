@@ -7,7 +7,7 @@ runner: `node:test` ผ่าน `tsx --test tests/*.ts` (`package.json`); ไ�
 | Scoped token auth | `tests/auth.test.ts` (6) | `tests/ai_gateway_service.test.ts` (status/generate scope, legacy refused) | gap |
 | Generate core, Thai policy, payload options | `tests/ai_gateway.test.ts` (15) | `tests/ai_gateway_service.test.ts` (payload, content-free telemetry, chat order) | gap |
 | Fallback | `tests/ai_gateway.test.ts` | `tests/ai_gateway_service.test.ts` (5xx, timeout) | gap |
-| Answer quality (30 คำถาม, `evals/answers.json`) | `tests/answer_eval.test.ts` (9, ตรวจชุดคำถามและเกณฑ์ ไม่เรียกโมเดล) | — | `npm run eval:answers` รันเองกับโมเดลในเครื่อง; โมเดล production: gap |
+| Answer quality (30 คำถาม, `evals/answers.json`) | `tests/answer_eval.test.ts` (11, ตรวจชุดคำถามและเกณฑ์ ไม่เรียกโมเดล) | — | `npm run eval:answers` รันเองกับโมเดลในเครื่อง; โมเดล production: gap |
 | Rate limit | `tests/ai_rate_limit.test.ts` (4) | `tests/ai_gateway_service.test.ts` (Retry-After) | gap |
 | Budget | `tests/ai_budget.test.ts` (13) | `tests/ai_gateway_service.test.ts` (fail closed, persists across restart) | gap |
 | Privacy class | — | `tests/ai_gateway_service.test.ts` (`private` → 403) | gap; `restricted` not asserted |
