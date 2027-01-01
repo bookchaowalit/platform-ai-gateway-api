@@ -31,8 +31,25 @@ Dockerfile, .railway/railway.ts build and deploy config (repository root is the 
 npm install
 npm test
 npm run build       # also installs api/ai-gateway-service deps (@sentry/node), needed by typecheck
-npm run typecheck   # tsc --noEmit, strict, over api/, mcp/ and tests/
+npm run typecheck   # tsc --noEmit, strict, over api/, evals/, mcp/ and tests/
 ```
+
+### Answer quality check
+
+```bash
+npm run eval:answers   # 30 questions, graded by fixed rules; exit 0 passed, 1 failed, 2 could not run
+```
+
+`evals/answers.json` holds the 30 questions (made up, no personal data), the rule for each answer and the pass rule: at
+least 27 of 30 right, and every `honesty` question right. Change a rule in a commit before the run it applies to; each
+run prints the SHA-256 of the file it used.
+
+The questions go through the gateway's own `generateAi` to a model server on this machine, so a run costs nothing: any
+other host and Ollama cloud models are refused, and no provider key or fallback is read. (A loopback proxy that forwards
+to a paid provider cannot be detected; do not point it at one.) It needs a running OpenAI-compatible server, by default
+Ollama with `ollama pull gemma3:4b`; `AI_EVAL_BASE_URL` and `AI_EVAL_MODEL` choose another. The result describes that
+local model behind the gateway, not the production model. CI does not run a model: `npm test` checks the questions, the
+rules and the no-cost guard (`tests/answer_eval.test.ts`).
 
 ## Deploy
 

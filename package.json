@@ -9,7 +9,8 @@
   },
   "scripts": {
     "test": "tsx --test tests/*.ts",
-    "typecheck": "tsc --noEmit -p .",
+    "eval:answers": "tsx evals/answers.ts",
+    "typecheck":"tsc --noEmit -p .",
     "build": "npm --prefix api/ai-gateway-service ci --no-audit --no-fund && npm --prefix api/ai-gateway-service run build",
     "mcp": "node mcp/bin.mjs",
     "mcp:answer": "node mcp/answer-bin.mjs"

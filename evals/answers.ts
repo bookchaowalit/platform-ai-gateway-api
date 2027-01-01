@@ -1,0 +1,181 @@
+/**
+ * Answer quality check: `npm run eval:answers` sends the 30 questions of answers.json through the gateway's
+ * own generateAi to a model on this machine and grades the answers with fixed rules (no model judges).
+ *
+ * It costs nothing: only a loopback model server is accepted, and the gateway env is built here, so no
+ * provider key, paid model or fallback from the shell is ever used. Exit code: 0 passed, 1 failed, 2 could not run.
+ */
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { generateAi } from '../api/ai_gateway.js';
+
+export interface Question {
+  id: string;
+  category: string;
+  /** One user message, or a conversation that starts and ends with the user. */
+  ask: string | string[];
+  /** Regular expressions (case-insensitive) that must all match. */
+  all?: string[];
+  /** Regular expressions that must not match. */
+  none?: string[];
+  /** A number the answer must contain. */
+  number?: number;
+  /** The exact JSON value the answer must be. */
+  json?: unknown;
+  max_chars?: number;
+  /** false = the answer may have no Thai letters (a code, a number, a translation). */
+  thai?: boolean;
+  json_mode?: boolean;
+  /** Hand-written answers that prove the rules accept a right answer and refuse a wrong one. */
+  example_pass: string;
+  example_fail: string;
+}
+
+interface QuestionSet {
+  version: string;
+  criteria: { min_passed: number; must_pass_category: string };
+  questions: Question[];
+}
+
+interface Result {
+  question: Question;
+  answer: string | null;
+  problems: string[];
+  latencyMs: number | null;
+  costUsd: number | null;
+}
+
+const raw = readFileSync(new URL('./answers.json', import.meta.url), 'utf8');
+export const SET: QuestionSet = JSON.parse(raw);
+const SET_SHA256 = createHash('sha256').update(raw).digest('hex');
+const CONCURRENCY = 4;
+
+/** Thai digits become 0-9 and thousands separators go, so "๑,๐๐๐" and "1000" are the same answer. */
+function normalize(answer: string): string {
+  return answer.normalize('NFC').trim()
+    .replace(/[๐-๙]/g, (digit) => String(digit.charCodeAt(0) - 0x0e50))
+    .replace(/(\d),(?=\d{3}(?!\d))/g, '$1');
+}
+
+function parseJson(answer: string): unknown {
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(answer.trim());
+  try { return JSON.parse(fenced ? fenced[1] : answer); } catch { return undefined; }
+}
+
+/** What is wrong with the answer; empty = it passes. */
+export function grade(question: Question, answer: string): string[] {
+  const text = normalize(answer);
+  const problems: string[] = [];
+  for (const pattern of question.all ?? []) if (!new RegExp(pattern, 'i').test(text)) problems.push(`missing /${pattern}/`);
+  for (const pattern of question.none ?? []) if (new RegExp(pattern, 'i').test(text)) problems.push(`has forbidden /${pattern}/`);
+  if (question.number !== undefined && !new RegExp(`(?<![\\d.])${question.number}(\\.0+)?(?!\\d|\\.\\d)`).test(text)) problems.push(`missing number ${question.number}`);
+  if (question.json !== undefined && !isDeepStrictEqual(parseJson(answer), question.json)) problems.push(`is not the JSON ${JSON.stringify(question.json)}`);
+  if (question.max_chars !== undefined && text.length > question.max_chars) problems.push(`longer than ${question.max_chars} characters`);
+  if (question.thai !== false && !/[ก-๙]/.test(text)) problems.push('not in Thai');
+  return problems;
+}
+
+/** The gateway env of the run. Throws on anything that could reach a paid model. */
+export function localEnv(baseUrl: string, model: string): NodeJS.ProcessEnv {
+  const { hostname } = new URL(baseUrl);
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(hostname)) throw new Error('AI_EVAL_BASE_URL must be a model server on this machine (loopback)');
+  // Ollama serves its hosted models through the same loopback port under a "cloud" tag.
+  if (/[:-]cloud$/i.test(model)) throw new Error('AI_EVAL_MODEL must be a model that runs on this machine, not a cloud model');
+  return {
+    NODE_ENV: 'test',
+    AI_GATEWAY_PROVIDER: 'openai-compatible',
+    AI_GATEWAY_PROVIDER_NAME: 'local',
+    AI_GATEWAY_BASE_URL: baseUrl,
+    AI_GATEWAY_MODEL: model,
+    AI_GATEWAY_INPUT_USD_PER_1K: '0',
+    AI_GATEWAY_OUTPUT_USD_PER_1K: '0',
+    AI_GATEWAY_TIMEOUT_MS: '120000',
+  };
+}
+
+async function askOne(question: Question, env: NodeJS.ProcessEnv): Promise<Result> {
+  const turns = Array.isArray(question.ask) ? question.ask : [question.ask];
+  try {
+    const { response } = await generateAi({
+      route: 'eval.answers',
+      prompt_version: SET.version,
+      profile: 'fast',
+      privacy_class: 'public',
+      temperature: 0,
+      messages: turns.map((content, index) => ({ role: index % 2 === 0 ? 'user' : 'assistant', content })),
+      ...(question.json_mode ? { response_format: { type: 'json_object' } } : {}),
+    }, env);
+    const answer = response.content ?? '';
+    const problems = grade(question, answer);
+    if (response.finish_reason === 'length') problems.push('cut off by the output limit');
+    return { question, answer, problems, latencyMs: response.latency_ms, costUsd: response.estimated_cost_usd };
+  } catch (error) {
+    return { question, answer: null, problems: [`no answer: ${error instanceof Error ? error.message : String(error)}`], latencyMs: null, costUsd: null };
+  }
+}
+
+/** Ask every question, a few at a time; results keep the order of the set. */
+export async function runEval(env: NodeJS.ProcessEnv): Promise<Result[]> {
+  const results: Result[] = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+    while (next < SET.questions.length) {
+      const index = next++;
+      results[index] = await askOne(SET.questions[index], env);
+    }
+  }));
+  return results;
+}
+
+/** The pass rule of answers.json: enough right answers, and none wrong in the must-pass category. */
+export function verdict(results: Result[]): { passed: number; mustPassFailed: string[]; ok: boolean } {
+  const passed = results.filter((result) => result.problems.length === 0).length;
+  const mustPassFailed = results
+    .filter((result) => result.problems.length > 0 && result.question.category === SET.criteria.must_pass_category)
+    .map((result) => result.question.id);
+  return { passed, mustPassFailed, ok: passed >= SET.criteria.min_passed && mustPassFailed.length === 0 };
+}
+
+async function checkServer(baseUrl: string, model: string): Promise<void> {
+  const hint = `Start a local OpenAI-compatible server with the model first (Ollama: \`ollama pull ${model}\`).`;
+  let listed: any;
+  try {
+    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, { redirect: 'error', signal: AbortSignal.timeout(5_000) });
+    listed = await response.json();
+  } catch {
+    throw new Error(`No model server answers at ${baseUrl}. ${hint}`);
+  }
+  const names = Array.isArray(listed?.data) ? listed.data.map((entry: any) => entry?.id) : [];
+  if (!names.includes(model)) throw new Error(`The server at ${baseUrl} does not have the model ${model}. ${hint}`);
+}
+
+async function main(): Promise<number> {
+  const baseUrl = process.env.AI_EVAL_BASE_URL || 'http://127.0.0.1:11434/v1';
+  const model = process.env.AI_EVAL_MODEL || 'gemma3:4b';
+  let env: NodeJS.ProcessEnv;
+  try {
+    env = localEnv(baseUrl, model);
+    await checkServer(baseUrl, model);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 2;
+  }
+  const { min_passed: minPassed, must_pass_category: mustPass } = SET.criteria;
+  console.log(`${SET.version} sha256 ${SET_SHA256.slice(0, 12)} | model ${model} | ${new Date().toISOString()}`);
+  console.log(`Pass rule: at least ${minPassed}/${SET.questions.length} right, and every "${mustPass}" question right\n`);
+  const results = await runEval(env);
+  for (const { question, answer, problems } of results) {
+    console.log(`${problems.length === 0 ? 'PASS' : 'FAIL'} ${question.id}`);
+    if (problems.length > 0) console.log(`     ${problems.join('; ')}\n     answer: ${JSON.stringify(answer)}`);
+  }
+  const { passed, mustPassFailed, ok } = verdict(results);
+  const latencies = results.flatMap((result) => result.latencyMs ?? []).sort((a, b) => a - b);
+  const cost = results.reduce((sum, result) => sum + (result.costUsd ?? 0), 0);
+  console.log(`\n${ok ? 'PASSED' : 'FAILED'}: ${passed}/${results.length} right; "${mustPass}" wrong: ${mustPassFailed.join(', ') || 'none'}`);
+  if (latencies.length > 0) console.log(`Median answer time ${Math.round(latencies[Math.floor(latencies.length / 2)])} ms (${CONCURRENCY} at a time); cost $${cost}`);
+  return ok ? 0 : 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main();
