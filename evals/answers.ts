@@ -63,13 +63,30 @@ function parseJson(answer: string): unknown {
   try { return JSON.parse(answer); } catch { return undefined; }
 }
 
+/** The number on its own: not part of a longer one, and not negated. */
+function numberPattern(value: number): string {
+  return `(?<![\\d.]|(?:^|[^\\w])[-−])${value}(\\.0+)?(?!\\d|\\.\\d)`;
+}
+
+/** Every rule of answers.json, compiled once: grading runs no pattern from anywhere else. */
+const RULES = new Map<string, RegExp>();
+for (const { all = [], none = [], number } of SET.questions) {
+  for (const source of [...all, ...none, ...(number === undefined ? [] : [numberPattern(number)])]) RULES.set(source, new RegExp(source, 'i'));
+}
+
+function rule(source: string): RegExp {
+  const compiled = RULES.get(source);
+  if (!compiled) throw new Error(`/${source}/ is not a rule of answers.json`);
+  return compiled;
+}
+
 /** What is wrong with the answer; empty = it passes. */
 export function grade(question: Question, answer: string): string[] {
   const text = normalize(answer);
   const problems: string[] = [];
-  for (const pattern of question.all ?? []) if (!new RegExp(pattern, 'i').test(text)) problems.push(`missing /${pattern}/`);
-  for (const pattern of question.none ?? []) if (new RegExp(pattern, 'i').test(text)) problems.push(`has forbidden /${pattern}/`);
-  if (question.number !== undefined && !new RegExp(`(?<![\\d.]|(?:^|[^\\w])[-−])${question.number}(\\.0+)?(?!\\d|\\.\\d)`).test(text)) problems.push(`missing number ${question.number}`);
+  for (const pattern of question.all ?? []) if (!rule(pattern).test(text)) problems.push(`missing /${pattern}/`);
+  for (const pattern of question.none ?? []) if (rule(pattern).test(text)) problems.push(`has forbidden /${pattern}/`);
+  if (question.number !== undefined && !rule(numberPattern(question.number)).test(text)) problems.push(`missing number ${question.number}`);
   if (question.json !== undefined && !isDeepStrictEqual(parseJson(answer), question.json)) problems.push(`is not the JSON ${JSON.stringify(question.json)}`);
   if (question.max_chars !== undefined && text.length > question.max_chars) problems.push(`longer than ${question.max_chars} characters`);
   if (question.thai !== false && !/[ก-๙]/.test(text)) problems.push('not in Thai');
